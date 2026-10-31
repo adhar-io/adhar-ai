@@ -588,7 +588,7 @@ pull. See [Project status](../README.md#-project-status).
 
 Questions and design discussion happen in
 [GitHub Discussions](https://github.com/adhar-io/adhar/discussions) and the
-[Adhar Slack](https://join.slack.com/t/adharworkspace/shared_invite/zt-26586j9sx-QGrIejNigvzGJrnyH~IXww).
+[Adhar Slack](https://join.slack.com/t/adhar-io/shared_invite/zt-4e93jrspf-HpEo6FRHwi1LA05TEJUCVg).
 
 <div align="center">
 <sub>Adhar • Built with ❤️ for developers!</sub>
