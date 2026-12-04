@@ -168,12 +168,29 @@ def _pod_summary(pod: dict[str, Any]) -> dict[str, Any]:
                 "restarts": c.get("restartCount"),
                 "state": next(iter((c.get("state") or {}).keys()), None),
                 "reason": _container_reason(c),
+                # The PREVIOUS exit, separately: a container crash looping
+                # after an OOM shows `CrashLoopBackOff` as its reason, and the
+                # OOMKilled that caused it is only in lastState.
+                "last_termination": ((c.get("lastState") or {}).get("terminated") or {}).get(
+                    "reason"
+                ),
                 "image": c.get("image"),
             }
             for c in containers
         ],
         "labels": meta.get("labels") or {},
+        # Why a Pending pod is Pending — the scheduler's own words
+        # ("0/5 nodes are available: 3 Insufficient memory …"), which is the
+        # difference between "the pool is full" and "misconfigured".
+        "scheduling": _scheduling(status),
     }
+
+
+def _scheduling(status: dict[str, Any]) -> dict[str, str] | None:
+    for c in status.get("conditions") or []:
+        if isinstance(c, dict) and c.get("type") == "PodScheduled" and c.get("status") == "False":
+            return {"reason": str(c.get("reason") or ""), "message": str(c.get("message") or "")}
+    return None
 
 
 def _container_reason(container: dict[str, Any]) -> str | None:

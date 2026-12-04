@@ -122,7 +122,7 @@ VECTOR_SEARCH_SQL = """
 SELECT id, doc_id, source, kind, origin, chunk, metadata, helpful, unhelpful,
        (embedding <=> %s::vector) AS distance
 FROM {table}
-WHERE embedding IS NOT NULL {kind_filter}
+WHERE embedding IS NOT NULL AND embed_model = %s {kind_filter}
 ORDER BY distance ASC
 LIMIT %s
 """
@@ -387,7 +387,10 @@ class KnowledgeStore:
                         log.info("embedding unavailable (%s); lexical only", exc)
                         vectors = []
                     if vectors:
-                        params: list[Any] = [vector_literal(vectors[0])]
+                        # Only rows from the QUERY's embedding model: mid
+                        # re-embed after a model change the table holds two
+                        # spaces, and cosine across them is noise that ranks.
+                        params: list[Any] = [vector_literal(vectors[0]), embedder_name(embedder)]
                         if kinds:
                             params.append(list(kinds))
                         params.append(k * 3)

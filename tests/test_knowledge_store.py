@@ -221,6 +221,17 @@ async def test_retrieval_works_with_no_embedder_at_all(store) -> None:
     assert all(h.retrieval == "lexical" for h in hits)
 
 
+async def test_vector_retrieval_never_mixes_embedding_models(store) -> None:
+    """Mid re-embed after a model change (the external embedder ->
+    `local/embedding`) the table holds two spaces. Only rows of the QUERY's
+    model may be vector candidates: a cosine across spaces still ranks."""
+    old, new = Embedder(name="gateway", model="v1"), Embedder(name="gateway", model="v2")
+    await store.ingest("a", [doc("a", "## A\n\nzebra quantum", origin="a")], old)
+    await store.ingest("b", [doc("b", "## B\n\nunrelated words", origin="b")], new)
+    hits = await store.search("nothing lexical matches", new, k=5)
+    assert [h.doc_id for h in hits if "vector" in h.retrieval] == ["b"]
+
+
 async def test_a_kind_filter_narrows_retrieval(store) -> None:
     embedder = Embedder()
     await store.ingest(

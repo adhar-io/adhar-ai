@@ -158,6 +158,9 @@ DEFAULT_AGENTS: tuple[AgentSpec, ...] = (
             "app_status", "sync_status", "app_diff", "list_pods", "describe",
             "get_events", "logs", "resource_health", "promql", "logql",
             "correlate", "slo_burn", "list_resources", "insights",
+            # The platform's own models: a 5xx on `local/*` is a model that is
+            # not Ready, OOMKilled or waiting for a node — read it, not guessed.
+            "models", "model_metrics",
             # "What changed" is very often "what was built and promoted". One
             # tool each, not the whole delivery domain: an agent's tool list is
             # schemas in every turn's prompt, so breadth here costs every run.
@@ -229,6 +232,7 @@ DEFAULT_AGENTS: tuple[AgentSpec, ...] = (
         tools=(
             "search_packages", "template_params", "scaffold", "propose_change",
             "list_xrs", "xr_status", "propose_xr", "app_status", "list_resources", "insights",
+            "models", "model_metrics",
         ),
         ceiling="suggest",
         knowledge_kinds=("adr", "package", "doc", "manifest", "environment", "cli"),
@@ -240,6 +244,8 @@ DEFAULT_AGENTS: tuple[AgentSpec, ...] = (
             # The `evolve` stage: changing the platform itself. "What breaks if
             # we upgrade?" reached no specialist before these.
             "upgrade", "migrat", "deprecat", "what breaks", "version skew",
+            # The platform's own models (ai/adhar-models).
+            "self-hosted model", "vllm", "llama.cpp", "models pool",
         ),
         # `guide` as well: "what golden paths exist" routes here on the
         # vocabulary and is a teaching question, not a build one. An agent that

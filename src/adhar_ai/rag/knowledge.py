@@ -107,6 +107,7 @@ class KnowledgeBase:
         vector_url: str = "",
         vector_collection: str = "adhar_knowledge",
         vector_api_key: str = "",
+        model_identity: Any = None,
     ) -> KnowledgeBase:
         """Assemble the sources this runtime can read.
 
@@ -180,7 +181,7 @@ class KnowledgeBase:
         if bundle is not None:
             sources.append(BundleSource(bundle, "examples"))
         if toolbox is not None:
-            sources.append(ClusterSource(toolbox))
+            sources.append(ClusterSource(toolbox, identity=model_identity))
         if findings is not None:
             sources.append(FindingsSource(findings))
         if notes is not None:

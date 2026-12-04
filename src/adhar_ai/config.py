@@ -187,6 +187,16 @@ class TelemetryConfig:
     loki_url: str = ""
     tempo_url: str = ""
     opencost_url: str = ""
+    #: The `X-Scope-OrgID` Prometheus/Mimir, Loki and Tempo queries carry
+    #: (adhar design 0030: one tenant per organisation).
+    #:   ""        no header: single-tenant backends (local development);
+    #:   "caller"  the caller's organisation(s), from the bearer agentgateway
+    #:             validated and passed through (clients/tenancy.py) — what the
+    #:             platform runs;
+    #:   <slug>    that tenant, always.
+    tenant: str = ""
+    #: Clients whose own token (no groups) reads the platform's tenant.
+    platform_clients: tuple[str, ...] = ("adhar-ai",)
 
     @classmethod
     def from_env(cls) -> TelemetryConfig:
@@ -195,6 +205,8 @@ class TelemetryConfig:
             loki_url=env("LOKI_URL", "ADHAR_AI_LOKI_URL").rstrip("/"),
             tempo_url=env("TEMPO_URL", "ADHAR_AI_TEMPO_URL").rstrip("/"),
             opencost_url=env("OPENCOST_URL", "ADHAR_AI_OPENCOST_URL").rstrip("/"),
+            tenant=env("ADHAR_AI_TELEMETRY_TENANT").strip(),
+            platform_clients=tuple(env_list("ADHAR_AI_TELEMETRY_PLATFORM_CLIENTS") or ["adhar-ai"]),
         )
 
 
@@ -388,6 +400,18 @@ class RuntimeEnv:
     #: profiles serve, so every agentic feature keeps answering while the
     #: hosted provider is out. Empty disables the fallback.
     llm_secondary_model: str = ""
+    #: The model the SMALL completions name: query rewrite and rerank (the
+    #: runtime has no summary or title completions of its own; those are part
+    #: of a run). The platform sets `local/fast` when it serves its own models.
+    #: Empty means the primary, which is how the runtime behaved before.
+    llm_fast_model: str = ""
+    #: Sent as `model` on `/v1/embeddings`. The platform sets `local/embedding`
+    #: when it serves its own models; empty omits the field, so the gateway's
+    #: own embeddings route chooses — exactly the behaviour before.
+    embedding_model: str = ""
+    #: Whether the platform serves its own models (ai/adhar-models). Only
+    #: informs what the runtime SAYS about its models; routing is by name.
+    models_enabled: bool = False
     oidc_issuer_url: str = ""
     oidc_client_id: str = "adhar-ai"
     rag_dsn: str = ""
@@ -437,6 +461,9 @@ class RuntimeEnv:
             ).rstrip("/"),
             llm_model=env("ADHAR_AI_LLM_MODEL", "MODEL", default=DEFAULT_MODELS["anthropic"]),
             llm_secondary_model=env("ADHAR_AI_LLM_SECONDARY_MODEL", "SECONDARY_MODEL", default=""),
+            llm_fast_model=env("ADHAR_AI_FAST_MODEL", "FAST_MODEL", default=""),
+            embedding_model=env("ADHAR_AI_EMBEDDING_MODEL", "EMBEDDING_MODEL", default=""),
+            models_enabled=env_bool("ADHAR_AI_MODELS_ENABLED", "MODELS_ENABLED"),
             oidc_issuer_url=env("OIDC_ISSUER_URL"),
             oidc_client_id=env("OIDC_CLIENT_ID", default="adhar-ai"),
             rag_dsn=rag_dsn_from_env(),

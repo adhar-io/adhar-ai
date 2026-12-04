@@ -26,6 +26,7 @@ from ..config import DEFAULT_MODELS, openai_v1_base
 from ..gateway.types import Message, ToolCall, ToolSpec
 from ..mcp.common.audit import emit, new_audit_id
 from ..observability import metrics, tracing
+from ..platform_models import ModelIdentity
 from ..resilience import BreakerRegistry, RetryPolicy, call_with_resilience
 from ..safety import CredentialScanner, ModelPolicy
 from .autonomy import RuntimeConfig, WritePolicy, rank
@@ -431,15 +432,16 @@ class GatewayClient:
         with (
             metrics.observe_llm_call(chosen) as observed,
             tracing.span(
-                "adhar_ai.llm.chat",
-                **{
-                    "gen_ai.system": "adhar-ai",
-                    "gen_ai.request.model": chosen,
-                    "gen_ai.request.max_tokens": max_tokens,
-                    "adhar.tenant": tenant,
-                },
+                f"chat {chosen}",
+                **tracing.genai_request_attributes(
+                    "chat", chosen, server=self.api_base, max_tokens=max_tokens
+                ),
+                **{"adhar.tenant": tenant},
             ) as current,
         ):
+            # Prompt content only when an operator opted in; the messages are
+            # already credential-scrubbed above.
+            tracing.record_input(current, body.get("messages"))
             payload = await call_with_resilience(
                 attempt,
                 target=f"llm-gateway/{chosen}",
@@ -454,7 +456,7 @@ class GatewayClient:
             observed["outcome"] = "ok"
             usage = payload.get("usage") if isinstance(payload, dict) else None
             metrics.record_usage(chosen, usage)
-            tracing.set_usage(current, usage)
+            tracing.set_response(current, payload)
             return payload
 
 
@@ -539,6 +541,8 @@ async def run(
             "never quote it at length or mention how it was retrieved.\n\n"
             f"{joined}"
         )
+    if note := model_note(gateway, session.model):
+        system += f"\n\n## The model answering\n\n{note}"
     if not session.may_write:
         system += (
             "\n\nThis session's autonomy level is `read-only`: no write tool is available. "
@@ -595,6 +599,20 @@ async def run(
         duration_ms=round((time.monotonic() - started) * 1000, 1),
     )
     return result
+
+
+def model_note(gateway: Any, requested: str | None) -> str:
+    """What this run names and where it is served, for "which model am I
+    talking to, and is it self-hosted?". From the gateway client's own
+    configuration — never guessed by the model — and empty for a client that
+    has none (a scripted gateway in tests)."""
+    primary = requested or getattr(gateway, "default_model", "") or ""
+    if not primary:
+        return ""
+    secondary = ""
+    if callable(getattr(gateway, "secondary_for", None)):
+        secondary = gateway.secondary_for(primary)
+    return ModelIdentity(primary=primary, secondary=secondary).sentence()
 
 
 async def _steps(

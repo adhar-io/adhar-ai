@@ -212,6 +212,77 @@ def test_a_go_template_manifest_parses_and_keeps_both_branches():
     assert "`keycloak-db-rw`" in text and "`keycloak-db-app`" in text
 
 
+# The shapes the platform's own .tmpl files use and that used to make a whole
+# file unparseable, so everything it declared vanished from the knowledge base
+# (the `adhar-ai-llm` ExternalSecret did, when it became a template).
+RAW_STRING_TEMPLATE = """\
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: adhar-ai-llm
+  namespace: adhar-system
+spec:
+  target:
+    template:
+      data:
+{{- if .AIModelsEnabled }}
+        PROVIDER: {{`"{{ .provider | default \\"local\\" }}"`}}
+{{- end }}
+        PRIMARY_MODEL: "{{ .AIPrimaryModel }}"
+        SECONDARY_MODEL: {{`"{{ if .m }}{{ .m }}{{ else }}`}}{{ .AISecondary }}{{`{{ end }}"`}}
+"""
+
+INDENTED_BLOCK_TEMPLATE = """\
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: temporal-ui-edge-ca
+data:
+  edge-ca.crt: |
+{{ .SelfSignedCert | trim | indent 4 }}
+  README: "where the CA comes from"
+  host: {{ .Host | quote }}
+"""
+
+
+def test_a_raw_string_action_passes_another_template_language_through():
+    r = _resource(RAW_STRING_TEMPLATE, "ai/adhar-ai/manifests/llm-secret-external.yaml.tmpl")
+    assert (r.kind, r.name) == ("ExternalSecret", "adhar-ai-llm")
+    data = r.spec["target"]["template"]["data"]
+    assert data["PROVIDER"] == '{{ .provider | default "local" }}'  # ESO's own, verbatim
+    assert data["PRIMARY_MODEL"] == "<AIPrimaryModel>"
+    assert data["SECONDARY_MODEL"] == "{{ if .m }}{{ .m }}{{ else }}<AISecondary>{{ end }}"
+
+
+def test_an_indented_block_value_and_a_piped_value_keep_the_file_parsing():
+    path = "application/temporal/manifests/platform/ui-edge-ca.yaml.tmpl"
+    r = _resource(INDENTED_BLOCK_TEMPLATE, path)
+    assert r.data["edge-ca.crt"].strip() == "<SelfSignedCert>"
+    assert r.data["README"] == "where the CA comes from"
+    assert r.data["host"] == "<Host>"
+
+
+def test_every_platform_template_manifest_parses(tmp_path: Path):
+    """Against the real stack when a checkout sits beside this repo."""
+    import os
+
+    import yaml
+
+    from adhar_ai.rag.manifests import _detemplate
+
+    root = Path(os.environ.get("ADHAR_REPO_PATH", "../adhar")) / "platform/stack/packages"
+    files = sorted(root.rglob("*.yaml.tmpl")) if root.is_dir() else []
+    if not files:
+        pytest.skip("no platform checkout beside this repo")
+    broken = []
+    for f in files:
+        try:
+            list(yaml.safe_load_all(_detemplate(f.read_text())))
+        except yaml.YAMLError as exc:
+            broken.append(f"{f.relative_to(root)}: {str(exc).splitlines()[0]}")
+    assert not broken, "template manifests the knowledge base cannot read:\n" + "\n".join(broken)
+
+
 def test_a_route_renders_hostname_gateway_and_backend():
     r = _resource(ROUTE, "core/adhar-console/manifests/httproute.yaml")
     text = render(r)

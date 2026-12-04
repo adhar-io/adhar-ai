@@ -34,6 +34,14 @@ rag = ["psycopg[binary]>=3.2", "pgvector>=0.3"]
 # Local embedding fallback when no LLM provider key is configured. Deliberately
 # optional — it is a ~2GB dependency tree.
 local-embeddings = ["sentence-transformers>=3.0"]
+# OpenTelemetry export of the runtime's GenAI spans (observability/tracing.py)
+# to the platform collector and to Langfuse/OpenLIT. Optional so a laptop needs
+# none of it; the platform image installs it. Absent means tracing is off.
+tracing = [
+    "opentelemetry-sdk>=1.44",
+    "opentelemetry-exporter-otlp-proto-http>=1.44",
+    "opentelemetry-exporter-otlp-proto-grpc>=1.44",
+]
 
 [project.scripts]
 adhar-ai = "adhar_ai.cli:main"

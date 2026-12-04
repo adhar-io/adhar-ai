@@ -166,7 +166,13 @@ class QdrantKnowledgeStore:
 
         # Payload indexes. Without them every filtered read is a full scan, and
         # ingestion filters by doc_id and origin on every document.
-        for field, schema in (("doc_id", "keyword"), ("origin", "keyword"), ("kind", "keyword")):
+        for field, schema in (
+            ("doc_id", "keyword"),
+            ("origin", "keyword"),
+            ("kind", "keyword"),
+            # Every search filters on it (see `search`), so it is indexed too.
+            ("embed_model", "keyword"),
+        ):
             try:
                 await self._call(
                     "PUT",
@@ -386,8 +392,18 @@ class QdrantKnowledgeStore:
             "limit": max(k * 3, k),
             "with_payload": True,
         }
+        # Only points embedded by the model that embedded the QUERY. While a
+        # corpus is being re-embedded after a model change (the external
+        # embedder -> `local/embedding`), the collection holds both spaces, and
+        # a cosine between them is noise that still ranks — no error, just
+        # wrong answers. Unmatched points are simply not candidates until their
+        # re-embed lands; the lexical index covers them meanwhile.
+        must: list[dict[str, Any]] = [
+            {"key": "embed_model", "match": {"value": embedder_name(embedder)}}
+        ]
         if kinds:
-            body["filter"] = {"must": [{"key": "kind", "match": {"any": list(kinds)}}]}
+            must.append({"key": "kind", "match": {"any": list(kinds)}})
+        body["filter"] = {"must": must}
         try:
             result = await self._call(
                 "POST", f"/collections/{self.collection}/points/search", body

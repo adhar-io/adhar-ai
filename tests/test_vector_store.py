@@ -25,6 +25,7 @@ class FakeQdrant:
         self.collection_dim = collection_dim
         self.calls: list[tuple[str, str]] = []
         self.indexes: list[str] = []
+        self.searches: list[dict] = []
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
@@ -85,12 +86,10 @@ class FakeQdrant:
                     self.points.pop(pid)
             return httpx.Response(200, json={"result": {"status": "completed"}})
         if path.endswith("/points/search"):
-            kinds = None
-            if "filter" in body:
-                kinds = set(body["filter"]["must"][0]["match"]["any"])
+            self.searches.append(body)
             out = []
             for pid, v in self.points.items():
-                if kinds is not None and v["payload"].get("kind") not in kinds:
+                if not _matches(v["payload"], body.get("filter") or {}):
                     continue
                 out.append({"id": pid, "payload": v["payload"], "score": 0.9})
             return httpx.Response(200, json={"result": out[: body["limit"]]})
@@ -105,6 +104,17 @@ class FakeQdrant:
             ]
             return httpx.Response(200, json={"result": out})
         return httpx.Response(404, json={"status": {"error": f"unhandled {path} {query}"}})
+
+
+def _matches(payload: dict, flt: dict) -> bool:
+    """Qdrant's `must` semantics for the two match shapes the store sends."""
+    for cond in flt.get("must") or []:
+        match, value = cond["match"], payload.get(cond["key"])
+        if "any" in match and value not in match["any"]:
+            return False
+        if "value" in match and value != match["value"]:
+            return False
+    return True
 
 
 def store_for(fake: FakeQdrant) -> QdrantKnowledgeStore:
@@ -180,7 +190,7 @@ async def test_prepare_creates_the_collection_and_its_indexes():
     assert store.ready and "kb" in store.status
     assert fake.collection_dim == 1536
     # Without these, every filtered read during ingest is a full scan.
-    assert set(fake.indexes) == {"doc_id", "origin", "kind"}
+    assert set(fake.indexes) == {"doc_id", "origin", "kind", "embed_model"}
 
 
 # A collection of the wrong width must NOT be used and must NOT be recreated:

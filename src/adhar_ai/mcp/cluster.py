@@ -10,6 +10,16 @@ from typing import Any
 
 from ..clients.kube import get_kube_client
 from ..config import MCPConfig
+from ..platform_models import (
+    CHANGE_HOW,
+    MODEL_GROUP,
+    MODEL_LABEL,
+    MODEL_PLURAL,
+    MODEL_VERSION,
+    is_self_hosted,
+    model_findings,
+    summarise_model,
+)
 from .common.tools import access_tools
 
 DOMAIN = "cluster"
@@ -115,6 +125,7 @@ def register(mcp: Any, cfg: MCPConfig) -> None:
                 }
             raise
         rows = [_insight_summary(i) for i in items]
+        _attribute_models(kube, rows)
         if namespace:
             # The API call is already scoped; this keeps the promise if a
             # client lists cluster-wide, as a fake or a cached lister might.
@@ -136,6 +147,60 @@ def register(mcp: Any, cfg: MCPConfig) -> None:
             "by_kind": dict(sorted(by_kind.items())),
             "by_namespace": dict(sorted(by_namespace.items())),
             "results": rows[: max(0, limit)],
+        }
+
+    @read
+    async def models(namespace: str | None = None) -> dict[str, Any]:
+        """The platform's own AI models: every `Model` (models.platform.adhar.io)
+        with its served names, task, engine, node, readiness and conditions,
+        the state of its serving pods, and the models that are a FINDING —
+        not Ready, or a pod OOMKilled, crash looping or Pending for capacity.
+
+        namespace: restrict to one namespace (platform models live in
+          `adhar-system`; omit for every namespace, teams' models included).
+
+        Read-only. Serving numbers (tokens/s, time to first token, queue depth,
+        KV cache) are `model_metrics` on the observability server. Deploying or
+        removing a model is a GitOps change; `how_to_change` says which.
+        """
+        kube = get_kube_client()
+        try:
+            items = kube.list_custom(MODEL_GROUP, MODEL_VERSION, MODEL_PLURAL, namespace)
+        except Exception as exc:  # noqa: BLE001 - absent XRD, not an error in the question
+            text = str(exc)
+            if "404" in text or "NotFound" in text or "not found" in text.lower():
+                return {
+                    "available": False,
+                    "count": 0,
+                    "models": [],
+                    "findings": [],
+                    "note": "this platform serves no models of its own "
+                    "(no Model XRD; ai/adhar-models is not installed)",
+                    "how_to_change": CHANGE_HOW,
+                }
+            raise
+        pods = kube.list_pods(namespace, None) if items else []
+        by_model: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        for pod in pods:
+            name = (pod.get("labels") or {}).get(MODEL_LABEL)
+            if name:
+                by_model.setdefault((str(pod.get("namespace")), name), []).append(pod)
+        summaries = []
+        for item in items:
+            meta = item.get("metadata") or {}
+            key = (str(meta.get("namespace")), str(meta.get("name")))
+            summaries.append(summarise_model(item, by_model.get(key, [])))
+        summaries.sort(key=lambda m: (str(m.get("namespace")), str(m.get("name"))))
+        served = sorted({n for m in summaries for n in m.get("servedNames") or []})
+        return {
+            "available": True,
+            "count": len(summaries),
+            "ready": sum(1 for m in summaries if m.get("ready")),
+            "served_names": served,
+            "self_hosted": all(is_self_hosted(n) for n in served),
+            "models": summaries,
+            "findings": model_findings(summaries),
+            "how_to_change": CHANGE_HOW,
         }
 
     @read
@@ -246,6 +311,44 @@ def _resource_summary(plural: str, obj: dict[str, Any]) -> dict[str, Any]:
     return summary
 
 
+def _attribute_models(kube: Any, rows: list[dict[str, Any]]) -> None:
+    """Name the model that wrote each explanation.
+
+    A Result carries only its `backend` (`openai`); the model is on the
+    K8sGPT CR that configured the scan (`spec.ai.model` — `local/fast` when the
+    platform serves its own models). Only a row whose explanation actually ran
+    gets one, and an unreadable K8sGPT CR costs the attribution, never the
+    insights.
+    """
+    if not any(r.get("details") for r in rows):
+        return
+    try:
+        # Cluster-wide: `namespace` scopes the PROBLEMS asked about, and the CR
+        # that explained them lives in adhar-system whatever that is.
+        configs = kube.list_custom("core.k8sgpt.ai", "v1alpha1", "k8sgpts", None)
+    except Exception:  # noqa: BLE001
+        return
+    by_backend: dict[tuple[str, str], str] = {}
+    for cfg in configs:
+        ai = ((cfg.get("spec") or {}).get("ai") or {}) if isinstance(cfg, dict) else {}
+        model = str(ai.get("model") or "")
+        if not model or not ai.get("enabled", True):
+            continue
+        ns = str((cfg.get("metadata") or {}).get("namespace") or "")
+        by_backend[(ns, str(ai.get("backend") or ""))] = model
+    only = set(by_backend.values())
+    for row in rows:
+        if not row.get("details"):
+            continue
+        # The CR that wrote a Result lives beside it (adhar-system here); with
+        # one K8sGPT CR in the cluster, as the platform ships, that one.
+        key = (str(row.get("crNamespace") or ""), str(row.get("backend") or ""))
+        model = by_backend.get(key) or (next(iter(only)) if len(only) == 1 else "")
+        if model:
+            row["model"] = model
+            row["selfHosted"] = is_self_hosted(model)
+
+
 def _insight_summary(obj: dict[str, Any]) -> dict[str, Any]:
     """One k8sgpt Result, as the facts it carries.
 
@@ -273,4 +376,7 @@ def _insight_summary(obj: dict[str, Any]) -> dict[str, Any]:
         "phase": status.get("lifecycle"),
         "backend": spec.get("backend") or None,
         "firstSeen": meta.get("creationTimestamp"),
+        # Where the Result itself lives (its K8sGPT CR's namespace), which is
+        # not the namespace of the object the problem is about.
+        "crNamespace": meta.get("namespace"),
     }

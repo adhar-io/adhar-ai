@@ -72,7 +72,22 @@ TEMPLATE_INLINE_IF_ELSE = re.compile(
     r"\{\{-?\s*if\b[^}]*\}\}(?P<a>[^{]*)\{\{-?\s*else\s*-?\}\}(?P<b>[^{]*)\{\{-?\s*end\s*-?\}\}"
 )
 TEMPLATE_INLINE_IF = re.compile(r"\{\{-?\s*if\b[^}]*\}\}(?P<a>[^{]*)\{\{-?\s*end\s*-?\}\}")
-TEMPLATE_VALUE = re.compile(r"\{\{-?\s*\.?([A-Za-z0-9_.]+)\s*-?\}\}")
+#: A placeholder, optionally through a pipeline (`{{ .Host | quote }}`).
+TEMPLATE_VALUE = re.compile(r"\{\{-?\s*\.?([A-Za-z0-9_.]+)(?:\s*\|[^}`]*?)?\s*-?\}\}")
+#: A block value on a line of its own (`{{ .SelfSignedCert | trim | indent 4 }}`)
+#: renders at column N, so its stand-in must too or the block scalar it
+#: belongs to ends early and the whole file stops parsing.
+TEMPLATE_INDENTED_BLOCK = re.compile(
+    r"^[ \t]*\{\{-?\s*\.?(?P<name>[A-Za-z0-9_.]+)\s*\|"
+    r"[^}`]*?\bn?indent\s+(?P<n>\d+)[^}`]*?-?\}\}[ \t]*$",
+    re.M,
+)
+#: A Go raw-string action (`{{`...`}}`) renders its text verbatim. Manifests
+#: use it to pass ANOTHER template language through (ESO's `{{ .key }}`), so
+#: it is set aside before the platform's own directives are rewritten and put
+#: back unchanged afterwards — otherwise the file does not parse at all and
+#: everything it declares vanishes from the knowledge base.
+TEMPLATE_RAW = re.compile(r"\{\{-?\s*`(?P<raw>[^`]*)`\s*-?\}\}")
 
 #: A CNPG cluster is reached through its `<name>-rw` Service. That hostname,
 #: wherever it appears — an env value, a ConfigMap setting, a container
@@ -142,13 +157,24 @@ def package_of(path: str) -> str:
 
 
 def _detemplate(text: str) -> str:
+    raws: list[str] = []
+
+    def _stash(m: re.Match[str]) -> str:
+        raws.append(m.group("raw"))
+        return f"\x00{len(raws) - 1}\x00"
+
+    text = TEMPLATE_RAW.sub(_stash, text)
     lines = [line for line in text.splitlines() if not TEMPLATE_CONTROL.match(line)]
     text = "\n".join(lines)
+    text = TEMPLATE_INDENTED_BLOCK.sub(
+        lambda m: " " * int(m.group("n")) + f"<{m.group('name')}>", text
+    )
     text = TEMPLATE_INLINE_IF_ELSE.sub(
         lambda m: f"{m.group('a').strip()} or {m.group('b').strip()}", text
     )
     text = TEMPLATE_INLINE_IF.sub(lambda m: m.group("a").strip(), text)
-    return TEMPLATE_VALUE.sub(lambda m: f"<{m.group(1)}>", text)
+    text = TEMPLATE_VALUE.sub(lambda m: f"<{m.group(1)}>", text)
+    return re.sub(r"\x00(\d+)\x00", lambda m: raws[int(m.group(1))], text)
 
 
 def parse_manifests(path: str, text: str) -> list[Resource]:

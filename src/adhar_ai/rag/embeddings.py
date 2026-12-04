@@ -14,11 +14,12 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Awaitable, Callable
-from typing import Protocol
+from typing import Any, Protocol
 
 import httpx
 
 from ..config import openai_v1_base
+from ..observability import tracing
 
 #: Yields the bearer for the gateway — the runtime's service-account token.
 TokenProvider = Callable[[], Awaitable[str]]
@@ -61,6 +62,7 @@ class GatewayEmbeddings:
         base_url: str,
         client: httpx.AsyncClient | None = None,
         token_provider: TokenProvider | None = None,
+        model: str = "",
     ) -> None:
         self.base_url = base_url.rstrip("/")
         #: Mints the bearer the gateway requires. Optional so a gateway with
@@ -73,7 +75,11 @@ class GatewayEmbeddings:
         #: it per row so that a change of embedding model BEHIND the gateway is
         #: detected and the affected rows are re-embedded — vectors from two
         #: models share no space, and mixing them degrades retrieval silently.
-        self.model = ""
+        #: Until the gateway reports one it is the model ASKED for, so the row
+        #: identity changes the moment the configured model does (the external
+        #: embedder -> `local/embedding`) even if a server echoes no name.
+        self.requested_model = (model or "").strip()
+        self.model = self.requested_model
 
     def _http(self) -> httpx.AsyncClient:
         if self._client is None:
@@ -86,11 +92,25 @@ class GatewayEmbeddings:
             token = await self._token_provider()
             if token:
                 headers["Authorization"] = f"Bearer {token}"
-        resp = await self._http().post(
-            f"{self.api_base}/embeddings", json={"input": texts}, headers=headers
-        )
-        resp.raise_for_status()
-        payload = resp.json()
+        body: dict[str, Any] = {"input": texts}
+        if self.requested_model:
+            # Under agentgateway the model name is the ROUTING key: `local/*`
+            # reaches the platform's own embedding model. Omitted when not
+            # configured, which leaves the gateway's embeddings route to
+            # choose — the behaviour before this existed.
+            body["model"] = self.requested_model
+        with tracing.span(
+            f"embeddings {self.requested_model}".strip(),
+            **tracing.genai_request_attributes(
+                "embeddings", self.requested_model or "", server=self.api_base
+            ),
+        ) as current:
+            resp = await self._http().post(
+                f"{self.api_base}/embeddings", json=body, headers=headers
+            )
+            resp.raise_for_status()
+            payload = resp.json()
+            tracing.set_response(current, payload, embeddings=True)
         if reported := str(payload.get("model") or ""):
             self.model = reported
         rows = sorted(payload.get("data") or [], key=lambda d: int(d.get("index", 0)))
@@ -124,7 +144,7 @@ class LocalEmbeddings:
 
 
 async def load_embeddings(
-    gateway_url: str, token_provider: TokenProvider | None = None
+    gateway_url: str, token_provider: TokenProvider | None = None, model: str = ""
 ) -> EmbeddingBackend | None:
     """The best available embedder, or `None` if there is none.
 
@@ -136,10 +156,11 @@ async def load_embeddings(
     missing optional dependency took the runtime down.
 
     Order: the gateway (which is where a key would be), then a local model, then
-    nothing.
+    nothing. `model` is the gateway model to name (`ADHAR_AI_EMBEDDING_MODEL`,
+    `local/embedding` when the platform serves its own); empty names none.
     """
     if gateway_url:
-        backend = GatewayEmbeddings(gateway_url, token_provider=token_provider)
+        backend = GatewayEmbeddings(gateway_url, token_provider=token_provider, model=model)
         try:
             await backend.embed(["adhar ai readiness probe"])
             return backend

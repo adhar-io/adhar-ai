@@ -18,7 +18,7 @@ from typing import Any, TypeVar
 
 from mcp.server.mcpserver.exceptions import ToolError
 
-from ...clients.errors import BackendNotConfigured, WriteNotPermitted
+from ...clients.errors import BackendNotConfigured, NoObservabilityTenant, WriteNotPermitted
 from ...provenance import ORIGIN_LABEL_KEY, ORIGIN_LABEL_VALUE
 
 _logger = logging.getLogger("adhar_ai.audit")
@@ -70,6 +70,7 @@ F = TypeVar("F", bound=Callable[..., Awaitable[Any]])
 #: nothing to say it from.
 EXPECTED_FAILURES: tuple[type[Exception], ...] = (
     BackendNotConfigured,
+    NoObservabilityTenant,
     WriteNotPermitted,
     ValueError,
     KeyError,

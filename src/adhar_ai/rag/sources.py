@@ -259,9 +259,14 @@ class ClusterSource:
 
     origin = "cluster"
 
-    def __init__(self, toolbox: Any, namespace: str = "adhar-system") -> None:
+    def __init__(
+        self, toolbox: Any, namespace: str = "adhar-system", identity: Any = None
+    ) -> None:
         self.toolbox = toolbox
         self.namespace = namespace
+        #: Which models THIS runtime names (platform_models.ModelIdentity), so
+        #: "which model am I talking to, and is it self-hosted?" is grounded.
+        self.identity = identity
 
     async def _call(self, tool: str, args: dict[str, Any]) -> dict[str, Any] | None:
         try:
@@ -345,7 +350,13 @@ class ClusterSource:
                     for err in row.get("errors") or []:
                         lines.append(f"- {err}")
                     if row.get("details"):
-                        lines += ["", f"k8sgpt's explanation: {row['details']}"]
+                        by = ""
+                        if row.get("model"):
+                            where = (
+                                "self-hosted" if row.get("selfHosted") else "external provider"
+                            )
+                            by = f" (written by model `{row['model']}`, {where})"
+                        lines += ["", f"k8sgpt's explanation{by}: {row['details']}"]
                     lines.append("")
                 docs.append(
                     Document(
@@ -357,6 +368,8 @@ class ClusterSource:
                         metadata={"count": insights["count"], "byKind": insights.get("by_kind")},
                     )
                 )
+
+        docs.extend(await self._model_documents())
 
         if packages := await self._call("search_packages", {}):
             rows = packages.get("packages") or packages.get("results") or []
@@ -377,6 +390,90 @@ class ClusterSource:
                         origin=self.origin,
                     )
                 )
+        return docs
+
+
+    async def _model_documents(self) -> list[Document]:
+        """The platform's own models, how they are serving, and which one this
+        runtime talks to — plus a FINDING for every model that is not Ready or
+        whose pod is OOMKilled, crash looping or Pending for capacity, under
+        the same kind k8sgpt's insights use."""
+        from ..platform_models import CHANGE_HOW, is_self_hosted
+
+        docs: list[Document] = []
+        lines = ["# AI models on this platform (live)", ""]
+        if self.identity is not None:
+            lines += ["## The model you are talking to", "", self.identity.sentence(), ""]
+        inventory = await self._call("models", {})
+        metrics: dict[str, dict[str, Any]] = {}
+        if inventory and inventory.get("count"):
+            if served := await self._call("model_metrics", {}):
+                metrics = {str(r.get("model")): r for r in served.get("models") or []}
+        if inventory and inventory.get("available"):
+            lines += [
+                "## Self-hosted models (Model XRs, ai/adhar-models)",
+                "",
+                f"{inventory.get('count', 0)} model(s), {inventory.get('ready', 0)} Ready. "
+                f"Served names: {', '.join(inventory.get('served_names') or []) or 'none'}.",
+                "",
+            ]
+            for m in inventory.get("models") or []:
+                state = {True: "Ready", False: "NOT Ready"}.get(m.get("ready"), "readiness unknown")
+                lines.append(
+                    f"- `{m.get('name')}` ({m.get('task') or '?'}) serves "
+                    f"{', '.join(f'`{n}`' for n in m.get('servedNames') or []) or 'nothing'} "
+                    f"on {m.get('engine') or 'an undecided engine'}"
+                    + (f", node `{m['node']}`" if m.get("node") else "")
+                    + f": {state}."
+                )
+                if numbers := metrics.get(str(m.get("name"))):
+                    shown = ", ".join(
+                        f"{k}={v}" for k, v in numbers.items() if k not in ("model", "engine")
+                    )
+                    lines.append(f"  Serving (5m): {shown}.")
+            lines += ["", CHANGE_HOW]
+        elif self.identity is not None and not any(
+            is_self_hosted(n) for n in (self.identity.primary, self.identity.secondary)
+        ):
+            lines += ["This platform serves no models of its own.", "", CHANGE_HOW]
+        if len(lines) > 2:
+            docs.append(
+                Document(
+                    doc_id="cluster:models",
+                    source="live: AI models",
+                    text="\n".join(lines),
+                    kind="resource",
+                    origin=self.origin,
+                    metadata={"count": (inventory or {}).get("count", 0)},
+                )
+            )
+
+        findings = (inventory or {}).get("findings") or []
+        if findings:
+            text = [
+                "# Model serving problems (live)",
+                "",
+                f"{len(findings)} model(s) of the platform's own are not serving properly.",
+                "",
+            ]
+            for f in findings:
+                names = ", ".join(f"`{n}`" for n in f.get("servedNames") or [])
+                text.append(f"## Model `{f.get('model')}` ({f.get('severity')})")
+                text.append("")
+                if names:
+                    text.append(f"Serves {names}; a request naming it fails at the AI gateway.")
+                text += [f"- {r}" for r in f.get("reasons") or []]
+                text.append("")
+            docs.append(
+                Document(
+                    doc_id="cluster:model-findings",
+                    source="live: model serving problems",
+                    text="\n".join(text),
+                    kind="finding",
+                    origin=self.origin,
+                    metadata={"count": len(findings)},
+                )
+            )
         return docs
 
 

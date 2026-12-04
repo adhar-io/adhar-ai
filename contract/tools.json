@@ -25,6 +25,10 @@
       "access": "read"
     },
     {
+      "name": "models",
+      "access": "read"
+    },
+    {
       "name": "resource_health",
       "access": "read"
     }
@@ -80,6 +84,10 @@
     },
     {
       "name": "correlate",
+      "access": "read"
+    },
+    {
+      "name": "model_metrics",
       "access": "read"
     }
   ],

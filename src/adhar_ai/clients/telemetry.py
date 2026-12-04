@@ -3,6 +3,10 @@
 These are the real query APIs: `/api/v1/query`, `/api/v1/query_range` and
 `/api/v1/alerts` on Prometheus, `/loki/api/v1/query_range` on Loki, and
 `/api/search` + `/api/traces/{id}` on Tempo.
+
+Every query takes ``tenants``: backend -> the `X-Scope-OrgID` to send (adhar
+design 0030 keeps one tenant per organisation; see clients/tenancy.py for who
+gets which). ``None`` sends no header, for single-tenant backends.
 """
 
 from __future__ import annotations
@@ -46,35 +50,57 @@ class TelemetryClient:
             raise BackendNotConfigured(backend, f"set {backend.upper()}_URL")
         return url
 
-    async def _get(self, backend: str, path: str, params: dict[str, Any]) -> dict[str, Any]:
-        resp = await self._http().get(f"{self._base(backend)}{path}", params=params)
+    async def _get(
+        self,
+        backend: str,
+        path: str,
+        params: dict[str, Any],
+        tenants: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        headers = {"X-Scope-OrgID": tenants[backend]} if tenants and backend in tenants else None
+        resp = await self._http().get(
+            f"{self._base(backend)}{path}", params=params, headers=headers
+        )
         resp.raise_for_status()
         return dict(resp.json())
 
     # ------------------------------------------------------------ Prometheus --
 
-    async def promql(self, query: str, time_: float | None = None) -> dict[str, Any]:
+    async def promql(
+        self, query: str, time_: float | None = None, tenants: dict[str, str] | None = None
+    ) -> dict[str, Any]:
         params: dict[str, Any] = {"query": query}
         if time_ is not None:
             params["time"] = time_
-        return await self._get("Prometheus", "/api/v1/query", params)
+        return await self._get("Prometheus", "/api/v1/query", params, tenants)
 
     async def promql_range(
-        self, query: str, minutes: int = 60, step: str = "60s"
+        self,
+        query: str,
+        minutes: int = 60,
+        step: str = "60s",
+        tenants: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         end = time.time()
         return await self._get(
             "Prometheus",
             "/api/v1/query_range",
             {"query": query, "start": end - minutes * 60, "end": end, "step": step},
+            tenants,
         )
 
-    async def alerts(self) -> dict[str, Any]:
-        return await self._get("Prometheus", "/api/v1/alerts", {})
+    async def alerts(self, tenants: dict[str, str] | None = None) -> dict[str, Any]:
+        return await self._get("Prometheus", "/api/v1/alerts", {}, tenants)
 
     # ------------------------------------------------------------------ Loki --
 
-    async def logql(self, query: str, minutes: int = 60, limit: int = 100) -> dict[str, Any]:
+    async def logql(
+        self,
+        query: str,
+        minutes: int = 60,
+        limit: int = 100,
+        tenants: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
         end = time.time()
         return await self._get(
             "Loki",
@@ -86,12 +112,15 @@ class TelemetryClient:
                 "limit": limit,
                 "direction": "backward",
             },
+            tenants,
         )
 
     # ----------------------------------------------------------------- Tempo --
 
-    async def traceql(self, query: str, limit: int = 20) -> dict[str, Any]:
-        return await self._get("Tempo", "/api/search", {"q": query, "limit": limit})
+    async def traceql(
+        self, query: str, limit: int = 20, tenants: dict[str, str] | None = None
+    ) -> dict[str, Any]:
+        return await self._get("Tempo", "/api/search", {"q": query, "limit": limit}, tenants)
 
-    async def trace(self, trace_id: str) -> dict[str, Any]:
-        return await self._get("Tempo", f"/api/traces/{trace_id}", {})
+    async def trace(self, trace_id: str, tenants: dict[str, str] | None = None) -> dict[str, Any]:
+        return await self._get("Tempo", f"/api/traces/{trace_id}", {}, tenants)

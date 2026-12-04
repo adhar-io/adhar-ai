@@ -34,6 +34,7 @@ from pydantic import BaseModel
 from .. import build_info
 from ..config import RuntimeEnv, env, env_int
 from ..observability import METRICS_CONTENT_TYPE, metrics, setup_tracing
+from ..platform_models import ModelIdentity
 from ..provenance import ORIGIN_LABEL_KEY, ORIGIN_LABEL_VALUE
 from .agents import AgentRegistry
 from .assist import PERSONA_NAMES, STAGE_NAMES, persona_for
@@ -215,6 +216,7 @@ def create_app(
             vector_api_key=environment.vector_api_key,
             toolbox=app.state.toolbox,
             findings=None,  # wired below, once the finding store exists
+            model_identity=ModelIdentity.from_env(environment),
         )
         app.state.rag_status = "starting"
 
@@ -381,6 +383,11 @@ def create_app(
                     "secondary": getattr(app.state.gateway, "secondary_model", ""),
                     "answered_by": getattr(app.state.gateway, "answered_by", {}),
                     "fallbacks": getattr(app.state.gateway, "fallbacks", {}),
+                    # Rewrite/rerank and embeddings, and whether the platform
+                    # serves its own models (`local/*` = self-hosted).
+                    "fast": environment.llm_fast_model or None,
+                    "embedding": environment.embedding_model or None,
+                    "models_enabled": environment.models_enabled,
                 },
                 "tasks": {
                     **app.state.tasks.snapshot(),
@@ -1000,7 +1007,12 @@ async def _bootstrap_knowledge(
     if gateway_ is not None and getattr(gateway_, "api_base", None):
         from ..rag.retrieval import GatewayQueryRewriter, GatewayReranker
 
-        model = app.state.env.llm_model
+        # The FAST model (`local/fast` when the platform serves its own):
+        # one short completion per question, twice, so it takes the small
+        # model and leaves the primary's capacity to the agent loop. Empty
+        # means the primary, as before. The run's bearer still rides on every
+        # call (retrieval.py), and a refusal still never opens a breaker.
+        model = app.state.env.llm_fast_model or app.state.env.llm_model
         if config_.rag_rerank:
             knowledge.reranker = GatewayReranker(gateway_, model)
         if config_.rag_rewrite:
@@ -1036,6 +1048,9 @@ async def _bootstrap_knowledge(
             # route; an unauthenticated probe 401s and the knowledge base
             # silently drops to lexical retrieval on every install.
             token_provider=app.state.policy.service_token,
+            # `local/embedding` when the platform serves its own models; the
+            # per-row model name makes the switch a re-embed, never a mix.
+            model=environment.embedding_model,
         )
         await knowledge.prepare()
         reports = await knowledge.refresh()

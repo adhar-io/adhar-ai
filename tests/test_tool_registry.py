@@ -25,10 +25,12 @@ EXPECTED = {
         "resource_health",
         "list_resources",
         "insights",
+        # The platform's own models (ai/adhar-models): read-only.
+        "models",
     },
     "gitops": {"app_status", "app_diff", "sync_status", "propose_change"},
     "provision": {"list_xrs", "xr_status", "propose_xr"},
-    "observability": {"promql", "logql", "traceql", "slo_burn", "correlate"},
+    "observability": {"promql", "logql", "traceql", "slo_burn", "correlate", "model_metrics"},
     "security": {"findings", "policy_explain", "posture", "propose_exception"},
     "cost": {"cost_by", "budget_status", "showback"},
     "catalog": {"search_packages", "template_params", "scaffold"},
