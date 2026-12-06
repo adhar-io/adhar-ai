@@ -8,11 +8,11 @@ special case.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from collections.abc import Iterable
-from contextlib import AsyncExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from mcp import ClientSession
@@ -64,21 +64,59 @@ def _access_of(tool: Any) -> str:
     return "write" if tool.name in KNOWN_WRITE_TOOLS else "read"
 
 
+class _ConnectFailed(Exception):
+    """A domain's handshake failed; the message is already operator-readable."""
+
+
+@dataclass(eq=False)
+class _Owner:
+    """The task that holds one domain's session, and how to stop it."""
+
+    stop: asyncio.Event = field(default_factory=asyncio.Event)
+    ready: asyncio.Future[Any] = field(
+        default_factory=lambda: asyncio.get_running_loop().create_future()
+    )
+    task: asyncio.Task[None] | None = None
+
+    def __post_init__(self) -> None:
+        # A handshake can fail after `connect` stopped waiting (timeout); mark
+        # the outcome retrieved so asyncio does not log it as lost.
+        self.ready.add_done_callback(lambda f: f.cancelled() or f.exception())
+
+
 class MCPToolbox:
     """One MCP session per domain server, rebuilt when a server goes away.
 
-    Each domain gets its OWN `AsyncExitStack`. That is not tidiness: with one
-    shared stack no single session can be torn down and rebuilt, so when an MCP
-    Deployment rolled — an image update, a node drain, an OOM kill — the runtime
-    kept a dead session for that domain forever. Every call through it failed
-    while `/healthz` still listed the domain as connected, because health was a
-    snapshot taken at start-up rather than a fact about now. Nothing alerted, and
-    only restarting the runtime brought the tools back.
+    EVERY SESSION IS OWNED BY A TASK OF ITS OWN (`_own`). That task enters the
+    transport and the `ClientSession`, initializes, lists the tools, then waits
+    for a stop signal — and exits those contexts itself. anyio ties a cancel
+    scope to the task that entered it, and `streamable_http_client` runs a task
+    group: whatever task opens a session HOSTS that scope, and a failure or a
+    close of the session from anywhere else cancels the host.
+
+    Before this, sessions were opened in the runtime's LIFESPAN task and held in
+    per-domain `AsyncExitStack`s. On a live GCP platform (2026-12-06) a cluster
+    `list_pods` reply passed the 1 MiB SSE event limit, the call failed, the
+    reconnect loop closed the domain's stack from its own task, and anyio
+    cancelled the lifespan task's pending `receive()`. The lifespan's `finally`
+    then ran while the process kept serving: intake draining, task queue closed,
+    every MCP session gone — a runtime that answered `/healthz` and refused every
+    run, permanently, about two minutes after each start. Guard:
+    `tests/test_toolbox_ownership.py`.
+
+    With an owner per session the blast radius of anything that happens to a
+    session — its transport dying, a reconnect, a close — is that one task.
     """
+
+    #: How long `connect` waits for a domain's handshake. Safe to bound now: the
+    #: wait happens in the CALLER, the contexts live in the owner task.
+    CONNECT_TIMEOUT = 30.0
+    #: How long a close waits for an owner to exit its contexts before cancelling it.
+    CLOSE_TIMEOUT = 5.0
 
     def __init__(self, servers: dict[str, str]) -> None:
         self.servers = servers
-        self._stacks: dict[str, AsyncExitStack] = {}
+        self._owners: dict[str, _Owner] = {}
         self._sessions: dict[str, ClientSession] = {}
         self._tools: dict[str, RemoteTool] = {}
         self.errors: dict[str, str] = {}
@@ -95,6 +133,42 @@ class MCPToolbox:
         url = base_url.rstrip("/")
         return url if url.endswith("/mcp") else f"{url}/mcp"
 
+    async def _own(self, domain: str, url: str, owner: _Owner) -> None:
+        """Hold one domain's session for its whole life, in THIS task.
+
+        Never raises: whatever ends the session is recorded as the domain's
+        error, and the domain drops out of `_sessions` so the reconnect loop
+        rebuilds it.
+        """
+        try:
+            async with streamable_http_client(url) as streams:
+                read, write = streams[0], streams[1]
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+                    listing = await session.list_tools()
+                    if not owner.ready.done():
+                        owner.ready.set_result((session, listing))
+                    await owner.stop.wait()
+        except BaseException as exc:  # noqa: BLE001
+            # BaseException, not Exception: a dying transport surfaces as a
+            # BaseExceptionGroup or a scope CancelledError. It ends THIS task
+            # and nothing else.
+            reason = _describe(exc)
+            if not owner.ready.done():
+                owner.ready.set_exception(_ConnectFailed(reason))
+            elif not owner.stop.is_set():
+                log.warning("mcp session for %s ended: %s", domain, reason)
+                self.errors[domain] = reason
+            if isinstance(exc, KeyboardInterrupt | SystemExit):
+                raise
+        finally:
+            if not owner.ready.done():
+                owner.ready.set_exception(_ConnectFailed(_HANDSHAKE_FAILED))
+            # Only the CURRENT owner may unpublish its session; an owner being
+            # replaced by a reconnect must not take the new session with it.
+            if self._owners.get(domain) is owner:
+                self._sessions.pop(domain, None)
+
     async def connect(self, domains: Iterable[str] | None = None) -> None:
         """Open a session per domain. Pass `domains` to (re)connect only some."""
         for domain in domains if domains is not None else list(self.servers):
@@ -102,37 +176,40 @@ class MCPToolbox:
             if base_url is None:
                 continue
             url = self._mcp_url(base_url)
-            stack = AsyncExitStack()
+            owner = _Owner()
+            owner.task = asyncio.create_task(
+                self._own(domain, url, owner), name=f"mcp-session:{domain}"
+            )
             try:
-                # NO timeout around these four lines, deliberately. They ENTER
-                # long-lived contexts whose cancel scopes must outlive this
-                # block; wrapping them in `fail_after` makes anyio tear the scope
-                # down at the end of the `with`, which breaks every connection —
-                # including the healthy ones. Bound the handshake at the
-                # transport instead if it ever needs bounding.
-                read, write = await stack.enter_async_context(streamable_http_client(url))
-                session = await stack.enter_async_context(ClientSession(read, write))
-                await session.initialize()
-                listing = await session.list_tools()
+                session, listing = await asyncio.wait_for(
+                    asyncio.shield(owner.ready), timeout=self.CONNECT_TIMEOUT
+                )
             except BaseException as exc:  # noqa: BLE001
-                # BaseException, not Exception. `streamable_http_client` runs its
-                # own anyio task group, so a connection failure surfaces as a
-                # BaseExceptionGroup or a scope CancelledError — neither of which
-                # `except Exception` catches. Letting one escape took down the
-                # whole sweep and left a half-entered stack behind.
-                await self._discard(stack)
-                self.errors[domain] = _describe(exc)
+                await self._stop(owner)
+                if isinstance(exc, _ConnectFailed):
+                    self.errors[domain] = str(exc)
+                elif isinstance(exc, TimeoutError):
+                    self.errors[domain] = (
+                        f"no MCP handshake within {self.CONNECT_TIMEOUT:.0f}s"
+                    )
+                else:
+                    # The CALLER was cancelled (shutdown): not this domain's fault.
+                    raise
                 self._sessions.pop(domain, None)
                 log.warning("mcp server %s unreachable at %s: %s", domain, url, self.errors[domain])
-                if isinstance(exc, KeyboardInterrupt | SystemExit):
-                    raise
                 continue
 
             # Replace cleanly: drop any previous session's tools first, so a
             # server that came back with a smaller tool list does not leave
             # phantom entries pointing at tools it no longer serves.
+            previous = self._owners.get(domain)
             self._forget(domain)
-            self._stacks[domain] = stack
+            self._owners[domain] = owner
+            if previous is not None and previous is not owner:
+                await self._stop(previous)
+            if owner.task.done():
+                # Died between handshake and publication; leave it unhealthy.
+                continue
             self._sessions[domain] = session
             self.errors.pop(domain, None)
             for tool in listing.tools:
@@ -145,45 +222,38 @@ class MCPToolbox:
                 )
 
     def _forget(self, domain: str) -> None:
-        """Drop a domain's session and tools, keeping its stack for the caller."""
+        """Drop a domain's session and tools (its owner is stopped separately)."""
         self._sessions.pop(domain, None)
         for name in [n for n, t in self._tools.items() if t.domain == domain]:
             del self._tools[name]
 
-    @staticmethod
-    async def _discard(stack: AsyncExitStack) -> None:
-        """Close a stack, tolerating a close from a different task.
+    async def _stop(self, owner: _Owner) -> None:
+        """Ask an owner to exit its contexts; cancel it if it will not.
 
-        anyio ties a cancel scope to the task that opened it, so unwinding a
-        session from a request task raises rather than closing. The connection
-        is then released when the process exits. That is an acceptable cost for
-        a rare event (a server restart) and far better than keeping a session
-        that can no longer carry a call.
+        Cancelling the OWNER is safe: its scopes are its own. Awaiting it here
+        does not propagate its outcome, because `_own` never raises.
         """
-        try:
-            await stack.aclose()
-        except (KeyboardInterrupt, SystemExit):
-            raise
-        except BaseException as exc:  # noqa: BLE001
-            # Same reason as in `connect`: unwinding another task's cancel scope
-            # raises rather than closing. The socket is released at process exit,
-            # which is an acceptable cost for a rare server restart.
-            log.debug("could not unwind an MCP session cleanly: %s", _describe(exc))
+        owner.stop.set()
+        task = owner.task
+        if task is None or task.done():
+            return
+        done, _ = await asyncio.wait({task}, timeout=self.CLOSE_TIMEOUT)
+        if not done:
+            task.cancel()
+            await asyncio.wait({task}, timeout=self.CLOSE_TIMEOUT)
 
     async def reconnect(self, domain: str) -> bool:
         """Rebuild one domain's session. Returns whether it is usable after.
 
-        Only ever called for a domain with NO live session — one that failed to
-        connect at start-up, or whose session a call has already been seen to
-        fail on. It deliberately does not probe healthy sessions: a liveness
-        ping issued from a different task than the one that opened the session
-        tears down its cancel scope, which killed every healthy domain at once
-        when it was tried.
+        Safe from ANY task — a request, the reconnect loop — because the old
+        session is closed by its own owner and the new one gets a new owner.
+        It still only runs for a domain with no live session (see `unhealthy`):
+        there is no reason to churn a session that works.
         """
-        stack = self._stacks.pop(domain, None)
+        owner = self._owners.pop(domain, None)
         self._forget(domain)
-        if stack is not None:
-            await self._discard(stack)
+        if owner is not None:
+            await self._stop(owner)
         await self.connect([domain])
         return domain in self._sessions
 
@@ -193,11 +263,11 @@ class MCPToolbox:
         return sorted(d for d in self.servers if d not in self._sessions)
 
     async def aclose(self) -> None:
-        for stack in list(self._stacks.values()):
-            await self._discard(stack)
-        self._stacks.clear()
+        owners = list(self._owners.values())
+        self._owners.clear()
         self._sessions.clear()
         self._tools.clear()
+        await asyncio.gather(*(self._stop(o) for o in owners))
 
     # ----------------------------------------------------------------------- #
 
@@ -330,7 +400,10 @@ def _describe(exc: BaseException) -> str:
         text = str(candidate).strip()
         if text:
             return f"{type(candidate).__name__}: {text}"
-    return "connection failed (the server did not complete the MCP handshake)"
+    return _HANDSHAKE_FAILED
+
+
+_HANDSHAKE_FAILED = "connection failed (the server did not complete the MCP handshake)"
 
 
 #: Exception types that are true but tell an operator nothing. anyio raises

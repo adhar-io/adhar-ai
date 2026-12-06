@@ -161,6 +161,13 @@ def _reindex(
 
     async def go() -> int:
         from .runtime.app import platform_repositories
+        from .runtime.auth import AuthPolicy
+
+        # The gateway enforces a JWT on /v1/embeddings like on every route, so
+        # the index presents the runtime's own client-credentials identity —
+        # exactly what the runtime passes. Without it every run 401'd and
+        # embedded nothing (knowledge-reindex.yaml names the gap).
+        policy = AuthPolicy.from_env()
 
         knowledge = KnowledgeBase.build(
             dsn=target_dsn,
@@ -175,11 +182,23 @@ def _reindex(
             vector_collection=environment.vector_collection,
             vector_api_key=environment.vector_api_key,
             embedder=await load_embeddings(
-                environment.llm_gateway_url, model=environment.embedding_model
+                environment.llm_gateway_url,
+                token_provider=policy.service_token,
+                model=environment.embedding_model,
             ),
         )
         if not await knowledge.prepare():
             print(f"knowledge store unavailable: {knowledge.store.status}", file=sys.stderr)
+            return 1
+        if knowledge.embedder is None:
+            # Without an embedder `refresh` writes NOTHING to the store and
+            # still reports every chunk as "written" — a nightly run that
+            # embedded nothing used to exit 0 and look healthy.
+            print(
+                "no embedder: the gateway refused or failed /v1/embeddings and no local "
+                "model is installed; nothing was indexed",
+                file=sys.stderr,
+            )
             return 1
         reports = await knowledge.refresh(only=sources)
         written = unchanged = deleted = 0

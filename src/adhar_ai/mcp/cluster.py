@@ -24,21 +24,58 @@ from .common.tools import access_tools
 
 DOMAIN = "cluster"
 
+#: Default `limit` of the list tools. Every reply is also bounded in bytes by
+#: the audit layer (common/bound.py); this keeps the common case well under it.
+DEFAULT_LIST_LIMIT = 200
+
+_COMPACT_POD_FIELDS = ("name", "namespace", "phase", "ready", "restarts", "node", "labels")
+
+
+def _pod_is_fine(pod: dict[str, Any]) -> bool:
+    """Sort key: False (a problem) before True (running, all ready, no restarts)."""
+    if pod.get("phase") == "Succeeded":
+        return True  # a finished Job pod: 0/1 ready is how success looks
+    ready = str(pod.get("ready") or "0/0").split("/")
+    return (
+        pod.get("phase") == "Running"
+        and len(ready) == 2
+        and ready[0] == ready[1]
+        and not pod.get("restarts")
+    )
+
+
+def _listed(key: str, shown: list[Any], total: int) -> dict[str, Any]:
+    """A list reply that says when it is not the whole list."""
+    return {"count": len(shown), "total": total, "truncated": len(shown) < total, key: shown}
+
 
 def register(mcp: Any, cfg: MCPConfig) -> None:
     read, write = access_tools(mcp, DOMAIN)
 
     @read
     async def list_pods(
-        namespace: str | None = None, label_selector: str | None = None
+        namespace: str | None = None,
+        label_selector: str | None = None,
+        limit: int = DEFAULT_LIST_LIMIT,
+        compact: bool = False,
     ) -> dict[str, Any]:
         """List pods with phase, readiness, restart counts and container states.
 
         namespace: restrict to one namespace (omit for cluster-wide).
         label_selector: standard Kubernetes selector, e.g. "app.kubernetes.io/part-of=adhar-ai".
+        limit: most pods to return (unhealthy ones first); `total` always counts all.
+        compact: only name, namespace, phase, ready, restarts, node and labels.
+
+        `adhar-system` alone holds ~500 pods on a full platform; their summaries
+        are larger than one MCP reply can carry, so ask narrowly.
         """
         pods = get_kube_client().list_pods(namespace, label_selector)
-        return {"count": len(pods), "pods": pods}
+        # Problems first, so a cut never hides the pod the question is about.
+        pods.sort(key=_pod_is_fine)
+        shown = pods[: max(0, limit)]
+        if compact:
+            shown = [{k: p.get(k) for k in _COMPACT_POD_FIELDS} for p in shown]
+        return _listed("pods", shown, len(pods))
 
     @read
     async def describe(namespace: str, name: str) -> dict[str, Any]:
@@ -47,15 +84,22 @@ def register(mcp: Any, cfg: MCPConfig) -> None:
 
     @read
     async def get_events(
-        namespace: str | None = None, involved_object: str | None = None
+        namespace: str | None = None,
+        involved_object: str | None = None,
+        limit: int = DEFAULT_LIST_LIMIT,
     ) -> dict[str, Any]:
-        """Recent Kubernetes events, newest last.
+        """Recent Kubernetes events, NEWEST FIRST.
 
         involved_object: filter to one object name (field selector involvedObject.name).
+        limit: most events to return — the newest ones; `total` counts all.
+
+        Newest first so that any cut (this `limit`, or the reply-size bound
+        every tool is under) drops the oldest events, never the latest.
         """
         selector = f"involvedObject.name={involved_object}" if involved_object else None
         events = get_kube_client().list_events(namespace, selector)
-        return {"count": len(events), "events": events}
+        shown = list(reversed(events[-limit:])) if limit > 0 else []
+        return _listed("events", shown, len(events))
 
     @read
     async def logs(
@@ -67,7 +111,11 @@ def register(mcp: Any, cfg: MCPConfig) -> None:
 
     @read
     async def list_resources(
-        group: str, version: str, plural: str, namespace: str | None = None
+        group: str,
+        version: str,
+        plural: str,
+        namespace: str | None = None,
+        limit: int = DEFAULT_LIST_LIMIT,
     ) -> dict[str, Any]:
         """List custom resources of one kind, summarised: name, namespace, readiness,
         and the facts that matter for that kind.
@@ -79,17 +127,15 @@ def register(mcp: Any, cfg: MCPConfig) -> None:
           external-secrets.io / v1 / externalsecrets       -> target secret, synced
           argoproj.io / v1alpha1 / applications            -> sync and health
         namespace: restrict to one namespace (omit for cluster-wide).
+        limit: most objects to return; `total` counts all.
 
         Read-only. Full objects are not returned: a CRD list is kilobytes of
         status per item, and this is for inventory rather than debugging —
         `describe` is for one object in detail.
         """
         items = get_kube_client().list_custom(group, version, plural, namespace)
-        return {
-            "kind": plural,
-            "count": len(items),
-            "items": [_resource_summary(plural, item) for item in items],
-        }
+        shown = [_resource_summary(plural, item) for item in items[: max(0, limit)]]
+        return {"kind": plural, **_listed("items", shown, len(items))}
 
     @read
     async def insights(

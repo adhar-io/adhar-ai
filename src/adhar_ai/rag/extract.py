@@ -157,7 +157,11 @@ class WorkloadGraphSource:
 
     async def extract(self) -> tuple[list[Node], list[Edge]]:
         try:
-            out = await self.toolbox.call("list_pods", {"namespace": self.namespace})
+            # Compact and bounded: the full summaries of a platform namespace
+            # (~500 pods) do not fit in one MCP reply (mcp/common/bound.py).
+            out = await self.toolbox.call(
+                "list_pods", {"namespace": self.namespace, "compact": True, "limit": 1000}
+            )
         except Exception as exc:  # noqa: BLE001
             log.debug("workload graph extraction failed: %s", exc)
             return [], []

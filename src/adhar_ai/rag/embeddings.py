@@ -18,7 +18,7 @@ from typing import Any, Protocol
 
 import httpx
 
-from ..config import openai_v1_base
+from ..config import env, openai_v1_base
 from ..observability import tracing
 
 #: Yields the bearer for the gateway — the runtime's service-account token.
@@ -29,6 +29,13 @@ log = logging.getLogger("adhar_ai.rag")
 #: Matches the `vector(1536)` column the platform's CNPG bootstrap SQL creates.
 EMBEDDING_DIM = 1536
 LOCAL_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
+
+#: Texts per /v1/embeddings request. A document is embedded in ONE call, and a
+#: platform document can be 60+ chunks: on the CPU-served `local/embedding`
+#: (~4 s per chunk measured on GCP, 2026-12-06) that one request outlived the
+#: 120 s client timeout, failed, and was retried on every refresh — the largest
+#: documents were never embedded at all. Bounded batches each finish in time.
+EMBED_BATCH = max(1, int(env("ADHAR_AI_EMBED_BATCH", default="8") or 8))
 
 
 class EmbeddingBackend(Protocol):
@@ -87,6 +94,12 @@ class GatewayEmbeddings:
         return self._client
 
     async def embed(self, texts: list[str]) -> list[list[float]]:
+        vectors: list[list[float]] = []
+        for start in range(0, len(texts), EMBED_BATCH):
+            vectors.extend(await self._embed_batch(texts[start : start + EMBED_BATCH]))
+        return vectors
+
+    async def _embed_batch(self, texts: list[str]) -> list[list[float]]:
         headers: dict[str, str] = {}
         if self._token_provider is not None:
             token = await self._token_provider()

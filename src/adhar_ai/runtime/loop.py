@@ -23,7 +23,7 @@ from typing import Any
 
 import httpx
 
-from ..config import DEFAULT_MODELS, env, openai_v1_base
+from ..config import env, openai_v1_base
 from ..gateway.types import Message, ToolCall, ToolSpec
 from ..mcp.common.audit import emit, new_audit_id
 from ..observability import metrics, tracing
@@ -261,13 +261,26 @@ class GatewayClient:
         self.base_url = base_url.rstrip("/")
         #: The base URL with exactly one `/v1`, whichever shape was configured.
         self.api_base = openai_v1_base(base_url)
-        self.default_model = default_model or DEFAULT_MODELS["anthropic"]
+        #: What a request that names no model runs on. NOT invented here: the
+        #: runtime's configuration decides it (`RuntimeEnv.llm_model`). This
+        #: used to fall back to `claude-sonnet-5`, which on an Adhar platform
+        #: routes to the Anthropic backend whatever the platform is keyed for
+        #: — the same class of failure as the console's bare `default` that
+        #: OpenRouter answered with "default is not a valid model ID"
+        #: (GCP, 2026-12-06).
+        self.default_model = default_model
         self._client = client
         self._owns_client = client is None
         #: A 503 from a provider is an ordinary event, not an exception, and a
         #: completion that fails on step four throws away the three steps before
         #: it. 300s ceiling because a long generation is legitimately slow.
-        self.retry = retry or RetryPolicy(attempts=3, base_delay=0.5, timeout=300.0)
+        self.retry = retry or RetryPolicy(
+            attempts=3,
+            base_delay=0.5,
+            # Per attempt. ADHAR_AI_LLM_TIMEOUT_SECONDS lowers it where the
+            # primary is a slow self-hosted model with a faster secondary.
+            timeout=float(env("ADHAR_AI_LLM_TIMEOUT_SECONDS", default="300") or 300),
+        )
         self.breakers = breakers or BreakerRegistry()
         #: Masks credential-shaped strings in the prompt. The agent assembles
         #: prompts from tool output it did not write — pod env blocks, log lines,
@@ -299,6 +312,18 @@ class GatewayClient:
             env("ADHAR_AI_STREAM_TOKENS", default="true").lower() not in ("0", "false", "no")
         )
 
+    def model_for(self, model: str | None) -> str:
+        """The model a request runs on: the one it names, else the configured
+        default, else the configured secondary. Never a made-up name."""
+        chosen = model or self.default_model or self.secondary_model
+        if not chosen:
+            raise ModelNotConfigured(
+                "no model is configured for this runtime: ADHAR_AI_LLM_MODEL is empty "
+                "(on an Adhar platform it comes from Secret adhar-ai-llm key "
+                "PRIMARY_MODEL — `adhar ai status` shows whether it is published)"
+            )
+        return chosen
+
     def secondary_for(self, model: str) -> str:
         """The model to try when `model` fails, or "" when there is none.
 
@@ -313,7 +338,10 @@ class GatewayClient:
 
     def _http(self) -> httpx.AsyncClient:
         if self._client is None:
-            self._client = httpx.AsyncClient(timeout=300.0)
+            # The transport's own read timeout must not undercut the per-attempt
+            # deadline (ADHAR_AI_LLM_TIMEOUT_SECONDS): at a fixed 300 s it cut
+            # every longer attempt short whatever the deadline said.
+            self._client = httpx.AsyncClient(timeout=self.retry.timeout or 300.0)
         return self._client
 
     async def aclose(self) -> None:
@@ -363,7 +391,7 @@ class GatewayClient:
             # provider was chosen" — the request lands on the gateway's fallback
             # rule and the answer's cost is unattributable. Naming the default
             # explicitly keeps the choice in the request where it is auditable.
-            "model": model or self.default_model,
+            "model": self.model_for(model),
             "messages": [m.model_dump(exclude_none=True) for m in messages],
             "max_tokens": max_tokens,
         }
@@ -382,17 +410,25 @@ class GatewayClient:
             # bundled local-dev gateway ignores it.
             headers["Authorization"] = f"Bearer {bearer}"
 
+        # A TIMED-OUT primary is not asked again when a secondary is standing
+        # by: another attempt on the same slow model only costs another full
+        # timeout before the fallback answers.
+        no_retry = _TIMEOUTS if self.secondary_for(chosen) else ()
+        timed_out: BaseException | None = None
         if on_delta is not None and self.streams:
             progress = {"started": False}
             try:
                 payload = await self._complete(
-                    body, headers, chosen, tenant, max_tokens, on_delta=on_delta, progress=progress
+                    body, headers, chosen, tenant, max_tokens, on_delta=on_delta,
+                    progress=progress, no_retry=no_retry,
                 )
             except (BudgetExhausted, ModelNotAllowed, GatewayRefused, StreamInterrupted):
                 raise
             except Exception as exc:
                 if progress["started"]:
                     raise
+                if no_retry and isinstance(exc, no_retry):
+                    timed_out = exc
                 log.info(
                     "streamed completion from %s failed before any token (%s: %s); "
                     "asking again without streaming",
@@ -405,7 +441,11 @@ class GatewayClient:
                 return payload
 
         try:
-            payload = await self._complete(body, headers, chosen, tenant, max_tokens)
+            if timed_out is not None:
+                raise timed_out  # straight to the secondary, below
+            payload = await self._complete(
+                body, headers, chosen, tenant, max_tokens, no_retry=no_retry
+            )
         except (BudgetExhausted, ModelNotAllowed, GatewayRefused):
             # Decisions about this caller. The secondary sits behind the same
             # gateway and the same policy, so trying it would only add a
@@ -451,6 +491,7 @@ class GatewayClient:
         max_tokens: int,
         on_delta: Callable[[str, str], None] | None = None,
         progress: dict[str, bool] | None = None,
+        no_retry: tuple[type[BaseException], ...] = (),
     ) -> dict[str, Any]:
         """One model's completion, with its retries, breaker, metrics and span.
 
@@ -505,6 +546,7 @@ class GatewayClient:
                 # token (retrieval's rewrite and rerank were, until 2026-10-09)
                 # would otherwise take the model away from all of them.
                 ignore=(BudgetExhausted, ModelNotAllowed, GatewayRefused),
+                no_retry=no_retry,
             )
             observed["outcome"] = "ok"
             usage = payload.get("usage") if isinstance(payload, dict) else None
@@ -652,6 +694,10 @@ class BudgetExhausted(RuntimeError):
     pass
 
 
+#: A completion that took too long: the deadline (asyncio) or the transport's.
+_TIMEOUTS: tuple[type[BaseException], ...] = (TimeoutError, httpx.TimeoutException)
+
+
 class GatewayRefused(RuntimeError):
     """The gateway refused this CALLER (401/403): a decision, not an outage.
 
@@ -666,6 +712,14 @@ class GatewayRefused(RuntimeError):
 
 class ModelNotAllowed(RuntimeError):
     """A caller named a model this platform does not permit."""
+
+
+class ModelNotConfigured(GatewayRefused):
+    """No model is configured at all. A configuration fact, not an outage: not
+    retried, not tried on another model, not counted against a breaker, and
+    nothing is sent — a request with an invented or empty model name lands on
+    the gateway's fallback route and fails there with a provider's error that
+    names the wrong cause."""
 
 
 #: Hard cap on one tool result as the model sees it. The raw dump used to be
@@ -977,7 +1031,12 @@ def explain_outcome(result: AgentResult) -> str:
     if result.kind == "budget_exhausted":
         return f"I stopped before answering: {error}."
     low = f" {error.lower()} "
-    if "refused this run's identity" in low or " 401 " in low or " 403 " in low:
+    if "no model is configured" in low:
+        hint = (
+            "Configure the platform's model: `adhar ai key set` for an external "
+            "provider, or enable the platform's own models (globalSettings.ai.models)."
+        )
+    elif "refused this run's identity" in low or " 401 " in low or " 403 " in low:
         hint = (
             "The runtime's identity is not allowed through the AI gateway — check the "
             "agentgateway authorization policy and the Keycloak `adhar-ai` client."

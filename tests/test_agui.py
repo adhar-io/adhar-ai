@@ -404,7 +404,7 @@ async def test_the_gateway_client_streams_tokens_and_assembles_tool_calls():
             ),
         )
     )
-    client = GatewayClient(GATEWAY, stream=True)
+    client = GatewayClient(GATEWAY, default_model="local/default", stream=True)
     heard: list[tuple[str, str]] = []
     payload = await client.chat([], None, tenant="t", on_delta=lambda k, t: heard.append((k, t)))
     await client.aclose()
@@ -423,7 +423,7 @@ async def test_a_gateway_that_ignores_stream_true_is_read_as_json():
     respx.post(f"{GATEWAY}/v1/chat/completions").mock(
         return_value=httpx.Response(200, json=_answer("plain"))
     )
-    client = GatewayClient(GATEWAY, stream=True)
+    client = GatewayClient(GATEWAY, default_model="local/default", stream=True)
     payload = await client.chat([], None, tenant="t", on_delta=lambda k, t: None)
     await client.aclose()
     assert payload["choices"][0]["message"]["content"] == "plain"
@@ -436,7 +436,9 @@ async def test_a_stream_that_fails_before_any_token_is_asked_again_without_strea
         httpx.Response(400, text="stream unsupported"),
         httpx.Response(200, json=_answer("ok")),
     ]
-    client = GatewayClient(GATEWAY, stream=True, retry=RetryPolicy(attempts=1))
+    client = GatewayClient(
+        GATEWAY, default_model="local/default", stream=True, retry=RetryPolicy(attempts=1)
+    )
     payload = await client.chat([], None, tenant="t", on_delta=lambda k, t: None)
     await client.aclose()
     assert payload["choices"][0]["message"]["content"] == "ok"
@@ -453,7 +455,7 @@ async def test_the_loop_streams_model_tokens_to_the_observer():
             content=_sse(_delta(content="Checkout "), _delta(content="is fine.")),
         )
     )
-    gateway = GatewayClient(GATEWAY, stream=True)
+    gateway = GatewayClient(GATEWAY, default_model="local/default", stream=True)
     emitter = AguiEmitter("t", "r")
     observer = AguiRunObserver(emitter)
     result = await run(gateway, FakeToolbox(), Session(observer=observer), "is checkout ok?")
@@ -469,7 +471,7 @@ async def test_a_run_without_an_observer_never_asks_the_gateway_to_stream(stream
     route = respx.post(f"{GATEWAY}/v1/chat/completions").mock(
         return_value=httpx.Response(200, json=_answer("fine"))
     )
-    gateway = GatewayClient(GATEWAY, stream=streams)
+    gateway = GatewayClient(GATEWAY, default_model="local/default", stream=streams)
     await run(gateway, FakeToolbox(), Session(), "ok?")
     await gateway.aclose()
     assert "stream" not in json.loads(route.calls[0].request.content)

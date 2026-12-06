@@ -218,7 +218,17 @@ def test_runtime_names_a_default_model(monkeypatch):
     """Under agentgateway the model name IS the routing key, so the runtime must
     always have one to name."""
     _clear_gateway_env(monkeypatch)
+    monkeypatch.delenv("KUBERNETES_SERVICE_HOST", raising=False)
+    monkeypatch.setenv("LLM_GATEWAY_URL", "http://127.0.0.1:8090/v1")  # the bundled gateway
     assert RuntimeEnv.from_env().llm_model == DEFAULT_MODELS["anthropic"]
+    # On the PLATFORM it invents nothing: the model comes from adhar-ai-llm,
+    # and an unset one is "not configured", not a vendor default the platform
+    # may not be keyed for (GCP, 2026-12-06).
+    monkeypatch.delenv("LLM_GATEWAY_URL")
+    assert RuntimeEnv.from_env().llm_model == ""
+    monkeypatch.setenv("LLM_GATEWAY_URL", "http://127.0.0.1:8090/v1")
+    monkeypatch.setenv("KUBERNETES_SERVICE_HOST", "10.96.0.1")
+    assert RuntimeEnv.from_env().llm_model == ""
     # `MODEL` is the key the adhar-ai-llm Secret projects.
     monkeypatch.setenv("MODEL", "claude-opus-4-5-20251101")
     assert RuntimeEnv.from_env().llm_model == "claude-opus-4-5-20251101"
@@ -312,3 +322,65 @@ def test_the_dockerfile_and_workflow_agree_on_the_build_args():
     # is what publishes `:latest`, which is what the platform deploys.
     assert "fetch-depth: 0" in workflow
     assert "git describe" in workflow
+
+
+def test_the_index_command_embeds_as_the_runtimes_own_identity(monkeypatch):
+    """`adhar-ai index` (the knowledge-reindex CronJob) built its embedder with
+    no token provider, so the Strict-JWT gateway answered every
+    /v1/embeddings with 401 and a nightly run embedded nothing."""
+    import adhar_ai.rag as rag
+    from adhar_ai import cli
+
+    seen: dict = {}
+
+    async def fake_load(gateway_url, token_provider=None, model=""):
+        seen["token_provider"] = token_provider
+        seen["model"] = model
+        return None
+
+    class _Store:
+        status = "test"
+
+    class _Knowledge:
+        store = _Store()
+
+        async def prepare(self):
+            return False
+
+    monkeypatch.setattr(rag, "load_embeddings", fake_load)
+    monkeypatch.setattr(rag.KnowledgeBase, "build", classmethod(lambda cls, **kw: _Knowledge()))
+    monkeypatch.setenv("ADHAR_AI_RAG_DSN", "postgresql://x@127.0.0.1:1/x")
+    monkeypatch.setenv("ADHAR_AI_EMBEDDING_MODEL", "local/embedding")
+    assert cli._reindex(None, None) == 1
+    provider = seen["token_provider"]
+    assert provider is not None and getattr(provider, "__name__", "") == "service_token"
+    assert seen["model"] == "local/embedding"
+
+
+def test_an_index_run_that_cannot_embed_fails_loudly(monkeypatch, capsys):
+    """With no embedder the knowledge base writes nothing to the store but still
+    counts every chunk as written; the run must not exit 0 looking healthy."""
+    import adhar_ai.rag as rag
+    from adhar_ai import cli
+
+    async def no_embedder(gateway_url, token_provider=None, model=""):
+        return None
+
+    refreshed: list = []
+
+    class _Knowledge:
+        embedder = None
+
+        async def prepare(self):
+            return True
+
+        async def refresh(self, only=()):
+            refreshed.append(only)
+            return []
+
+    monkeypatch.setattr(rag, "load_embeddings", no_embedder)
+    monkeypatch.setattr(rag.KnowledgeBase, "build", classmethod(lambda cls, **kw: _Knowledge()))
+    monkeypatch.setenv("ADHAR_AI_RAG_DSN", "postgresql://x@127.0.0.1:1/x")
+    assert cli._reindex(None, None) == 1
+    assert refreshed == [], "nothing is refreshed without an embedder"
+    assert "no embedder" in capsys.readouterr().err

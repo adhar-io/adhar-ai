@@ -141,7 +141,10 @@ async def test_moving_to_the_local_embedder_re_embeds_and_never_mixes_spaces():
         client=httpx.AsyncClient(transport=httpx.MockTransport(old_handler)),
     )
     for name in ("docs/a.md", "docs/b.md"):
-        await store.ingest("docs", [doc(name)], {name: [chunk(0, "x", doc_id=name)]}, embedder=old)
+        await store.ingest(
+            "docs", [doc(name)], old, prune=False,
+            chunks_by_doc={name: [chunk(0, "x", doc_id=name)]},
+        )
 
     new_handler, seen = _embedding_server(1024, "local/embedding")
     new = GatewayEmbeddings(
@@ -151,7 +154,8 @@ async def test_moving_to_the_local_embedder_re_embeds_and_never_mixes_spaces():
     )
     # Only a/… re-embedded so far: the migration is half done.
     report = await store.ingest(
-        "docs", [doc("docs/a.md")], {"docs/a.md": [chunk(0, "x")]}, embedder=new
+        "docs", [doc("docs/a.md")], new, prune=False,
+        chunks_by_doc={"docs/a.md": [chunk(0, "x")]},
     )
     assert report.chunks_written == 1, "same text, new model: must be re-embedded"
     migrated = fake.points[point_id("docs/a.md", 0)]
@@ -797,3 +801,30 @@ def test_with_the_sdk_installed_spans_reach_an_exporter(monkeypatch):
     (span,) = exporter.get_finished_spans()
     assert span.name == "chat local/fast"
     assert span.attributes["gen_ai.request.model"] == "local/fast"
+
+
+async def test_a_long_document_is_embedded_in_bounded_batches():
+    """One request per document outlived the client timeout on a CPU-served
+    embedding model, so the largest documents were never embedded. Batches
+    are bounded, and the vectors come back in the order of the texts."""
+    from adhar_ai.rag import embeddings as emb_mod
+
+    sizes: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        sizes.append(len(body["input"]))
+        rows = [
+            {"index": i, "embedding": [float(int(text.split()[-1]))] * 4}
+            for i, text in reversed(list(enumerate(body["input"])))
+        ]
+        return httpx.Response(200, json={"model": "local/embedding", "data": rows})
+
+    client = GatewayEmbeddings(
+        PLATFORM_LLM_GATEWAY_URL,
+        client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        model="local/embedding",
+    )
+    vectors = await client.embed([f"chunk {i}" for i in range(20)])
+    assert sizes == [emb_mod.EMBED_BATCH] * 2 + [20 - 2 * emb_mod.EMBED_BATCH]
+    assert [v[0] for v in vectors] == [float(i) for i in range(20)]

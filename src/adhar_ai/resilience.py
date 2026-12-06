@@ -168,6 +168,7 @@ async def call_with_resilience[T](
     policy: RetryPolicy | None = None,
     breaker: CircuitBreaker | None = None,
     ignore: tuple[type[BaseException], ...] = (),
+    no_retry: tuple[type[BaseException], ...] = (),
 ) -> T:
     """Run `operation`, retrying what is worth retrying.
 
@@ -180,6 +181,12 @@ async def call_with_resilience[T](
     401/403. They are re-raised untouched, never retried, and never counted
     against the breaker: a breaker that opens on them stops a healthy
     dependency from serving every other caller.
+
+    `no_retry` names failures that DO count against the breaker but are not
+    worth a second attempt on the same dependency — a timed-out completion when
+    another model is standing by: trying the same slow model again only spends
+    another full timeout before the fallback (GCP, 2026-12-06: three 300 s
+    attempts on a CPU-served model kept a chat waiting 15 minutes).
     """
     policy = policy or RetryPolicy()
     if breaker is not None:
@@ -201,7 +208,8 @@ async def call_with_resilience[T](
             if ignore and isinstance(exc, ignore):
                 raise
             last = exc
-            if not is_retryable(exc) or attempt == policy.attempts - 1:
+            final = bool(no_retry) and isinstance(exc, no_retry)
+            if final or not is_retryable(exc) or attempt == policy.attempts - 1:
                 if breaker is not None:
                     breaker.failed()
                 raise

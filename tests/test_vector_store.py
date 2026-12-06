@@ -134,6 +134,13 @@ class Embedder:
         return [[0.1] * 1536 for _ in texts]
 
 
+async def ingest(store, origin, documents, chunks_by_doc, embedder=None, **kw):
+    """These tests hand the store explicit chunk maps; the knowledge base's own
+    call shape is pinned separately (test_the_knowledge_base_contract_...)."""
+    kw.setdefault("prune", False)
+    return await store.ingest(origin, documents, embedder, chunks_by_doc=chunks_by_doc, **kw)
+
+
 def doc(doc_id: str, kind: str = "doc") -> Document:
     return Document(doc_id=doc_id, source=doc_id, kind=kind, text="x", origin="docs", metadata={})
 
@@ -215,13 +222,13 @@ async def test_ingest_writes_once_and_skips_unchanged_content():
 
     docs = [doc("docs/a.md")]
     chunks = {"docs/a.md": [chunk(0, "hello"), chunk(1, "world")]}
-    first = await store.ingest("docs", docs, chunks, embedder=emb, seen_doc_ids={"docs/a.md"})
+    first = await ingest(store, "docs", docs, chunks, embedder=emb, seen_doc_ids={"docs/a.md"})
     assert first.chunks_written == 2 and first.embeddings_called == 2
     assert len(fake.points) == 2
 
     # Same content, same model: nothing re-embedded. This is what makes a
     # nightly refresh of a corpus that barely moved affordable.
-    second = await store.ingest("docs", docs, chunks, embedder=emb, seen_doc_ids={"docs/a.md"})
+    second = await ingest(store, "docs", docs, chunks, embedder=emb, seen_doc_ids={"docs/a.md"})
     assert second.chunks_unchanged == 2
     assert second.chunks_written == 0
     assert emb.calls == 2, "unchanged chunks were re-embedded"
@@ -234,9 +241,9 @@ async def test_a_changed_chunk_is_re_embedded_and_replaced_in_place():
     await store.prepare()
     emb = Embedder()
     docs = [doc("docs/a.md")]
-    await store.ingest("docs", docs, {"docs/a.md": [chunk(0, "old")]}, embedder=emb)
+    await ingest(store, "docs", docs, {"docs/a.md": [chunk(0, "old")]}, embedder=emb)
     pid = point_id("docs/a.md", 0)
-    await store.ingest("docs", docs, {"docs/a.md": [chunk(0, "new")]}, embedder=emb)
+    await ingest(store, "docs", docs, {"docs/a.md": [chunk(0, "new")]}, embedder=emb)
     # Replaced, not duplicated — the id is derived from identity.
     assert len(fake.points) == 1
     assert fake.points[pid]["payload"]["chunk"] == "new"
@@ -251,9 +258,9 @@ async def test_a_shortened_document_loses_its_tail():
     await store.prepare()
     emb = Embedder()
     docs = [doc("docs/a.md")]
-    await store.ingest("docs", docs, {"docs/a.md": [chunk(0, "a"), chunk(1, "b")]}, embedder=emb)
+    await ingest(store, "docs", docs, {"docs/a.md": [chunk(0, "a"), chunk(1, "b")]}, embedder=emb)
     assert len(fake.points) == 2
-    report = await store.ingest("docs", docs, {"docs/a.md": [chunk(0, "a")]}, embedder=emb)
+    report = await ingest(store, "docs", docs, {"docs/a.md": [chunk(0, "a")]}, embedder=emb)
     assert report.chunks_deleted == 1
     assert len(fake.points) == 1
 
@@ -266,7 +273,7 @@ async def test_a_document_the_origin_no_longer_has_is_forgotten():
     store = store_for(fake)
     await store.prepare()
     emb = Embedder()
-    await store.ingest(
+    await ingest(store, 
         "docs",
         [doc("docs/a.md"), doc("docs/gone.md")],
         {"docs/a.md": [chunk(0, "a")], "docs/gone.md": [chunk(0, "g", doc_id="docs/gone.md")]},
@@ -274,7 +281,7 @@ async def test_a_document_the_origin_no_longer_has_is_forgotten():
         seen_doc_ids={"docs/a.md", "docs/gone.md"},
     )
     assert len(fake.points) == 2
-    report = await store.ingest(
+    report = await ingest(store, 
         "docs", [doc("docs/a.md")], {"docs/a.md": [chunk(0, "a")]},
         embedder=emb, seen_doc_ids={"docs/a.md"},
     )
@@ -290,13 +297,13 @@ async def test_a_new_embedding_model_re_embeds_unchanged_content():
     store = store_for(fake)
     await store.prepare()
     old = Embedder()
-    await store.ingest("docs", [doc("docs/a.md")], {"docs/a.md": [chunk(0, "a")]}, embedder=old)
+    await ingest(store, "docs", [doc("docs/a.md")], {"docs/a.md": [chunk(0, "a")]}, embedder=old)
 
     class Other(Embedder):
         model = "nomic-embed-text"
 
     new = Other()
-    report = await store.ingest(
+    report = await ingest(store, 
         "docs", [doc("docs/a.md")], {"docs/a.md": [chunk(0, "a")]}, embedder=new
     )
     assert report.chunks_written == 1, "a model change must not reuse the old vectors"
@@ -310,7 +317,7 @@ async def test_search_filters_by_kind_and_weights_the_result():
     store = store_for(fake)
     await store.prepare()
     emb = Embedder()
-    await store.ingest(
+    await ingest(store, 
         "docs",
         [doc("docs/a.md", kind="adr"), doc("docs/b.md", kind="doc")],
         {
@@ -343,13 +350,13 @@ async def test_feedback_is_counted_and_survives_a_reingest():
     store = store_for(fake)
     await store.prepare()
     emb = Embedder()
-    await store.ingest("docs", [doc("docs/a.md")], {"docs/a.md": [chunk(0, "a")]}, embedder=emb)
+    await ingest(store, "docs", [doc("docs/a.md")], {"docs/a.md": [chunk(0, "a")]}, embedder=emb)
     pid = point_id("docs/a.md", 0)
     assert await store.record_feedback([pid], helpful=True) == 1
     assert fake.points[pid]["payload"]["helpful"] == 1
     # Re-ingesting CHANGED content must carry the vote across, or every edit
     # silently resets what users told us about the chunk.
-    await store.ingest("docs", [doc("docs/a.md")], {"docs/a.md": [chunk(0, "a2")]}, embedder=emb)
+    await ingest(store, "docs", [doc("docs/a.md")], {"docs/a.md": [chunk(0, "a2")]}, embedder=emb)
     assert fake.points[pid]["payload"]["helpful"] == 1
 
 
@@ -375,3 +382,42 @@ async def test_with_no_url_the_store_is_simply_disabled():
     assert await store.prepare() is False
     assert "disabled" in store.status
     assert await store.search("x", embedder=Embedder()) == []
+
+
+# THE CONTRACT the knowledge base uses. `KnowledgeBase.refresh` calls
+# `store.ingest(origin, documents, embedder)` and `learn`/findings call it with
+# `prune=False` — whichever store it was built with. The Qdrant store took the
+# chunk map third, so it received the embedder there and every origin failed
+# with `'GatewayEmbeddings' object has no attribute 'get'`: with Qdrant
+# configured nothing was ever embedded (found live, GCP 2026-12-06).
+@pytest.mark.asyncio
+async def test_the_knowledge_base_contract_reaches_the_qdrant_store():
+    import inspect
+
+    from adhar_ai.rag.store import KnowledgeStore
+
+    fake = FakeQdrant()
+    store = store_for(fake)
+    await store.prepare()
+    emb = Embedder()
+    a = Document(doc_id="docs/a.md", source="docs/a.md", kind="doc", text="alpha beta",
+                 origin="docs", metadata={})
+    gone = Document(doc_id="docs/gone.md", source="docs/gone.md", kind="doc", text="gamma",
+                    origin="docs", metadata={})
+
+    report = await store.ingest("docs", [a, gone], emb)  # exactly knowledge.py's call
+    assert report.error == "" and report.chunks_written == 2
+    note = Document(doc_id="notes/n", source="n", kind="note", text="a note", origin="notes",
+                    metadata={})
+    assert (await store.ingest("notes", [note], emb, prune=False)).chunks_written == 1
+
+    # prune=True (the default) forgets what the origin no longer has ...
+    report = await store.ingest("docs", [a], emb)
+    assert report.chunks_deleted >= 1
+    docs_left = {v["payload"]["doc_id"] for v in fake.points.values()}
+    assert docs_left == {"docs/a.md", "notes/n"}, "... and only within that origin"
+
+    # The two stores keep one call shape.
+    qdrant = list(inspect.signature(store.ingest).parameters)[:4]
+    pg = list(inspect.signature(KnowledgeStore.ingest).parameters)[1:5]
+    assert qdrant == pg == ["origin", "documents", "embedder", "prune"]

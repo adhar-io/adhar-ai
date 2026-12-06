@@ -453,13 +453,16 @@ class RuntimeEnv:
                 return explicit
             return f"{repo}/{sub}" if repo else ""
 
+        gateway_url = env(
+            "LLM_GATEWAY_URL",
+            "ADHAR_AI_LLM_GATEWAY_URL",
+            default=PLATFORM_LLM_GATEWAY_URL,
+        ).rstrip("/")
         return cls(
-            llm_gateway_url=env(
-                "LLM_GATEWAY_URL",
-                "ADHAR_AI_LLM_GATEWAY_URL",
-                default=PLATFORM_LLM_GATEWAY_URL,
-            ).rstrip("/"),
-            llm_model=env("ADHAR_AI_LLM_MODEL", "MODEL", default=DEFAULT_MODELS["anthropic"]),
+            llm_gateway_url=gateway_url,
+            llm_model=env(
+                "ADHAR_AI_LLM_MODEL", "MODEL", default=default_chat_model(gateway_url)
+            ),
             llm_secondary_model=env("ADHAR_AI_LLM_SECONDARY_MODEL", "SECONDARY_MODEL", default=""),
             llm_fast_model=env("ADHAR_AI_FAST_MODEL", "FAST_MODEL", default=""),
             embedding_model=env("ADHAR_AI_EMBEDDING_MODEL", "EMBEDDING_MODEL", default=""),
@@ -483,6 +486,24 @@ class RuntimeEnv:
             cli_path=under("ADHAR_AI_CLI_PATH", ""),
             knowledge_path=env("ADHAR_AI_KNOWLEDGE_PATH", default=""),
         )
+
+
+def default_chat_model(gateway_url: str) -> str:
+    """The chat model to name when none is configured.
+
+    EMPTY on an Adhar platform — in a Pod, or pointed at the platform's
+    agentgateway — so the runtime says it is not configured instead of sending
+    a name the platform may not serve. agentgateway routes on the model name,
+    and a vendor default it is not keyed for (`claude-sonnet-5` on a platform
+    keyed for OpenRouter) fails at the provider with an error about the wrong
+    thing; the console's literal `default` did exactly that on GCP (2026-12-06):
+    "default is not a valid model ID". On a laptop with the bundled gateway the
+    Anthropic default (ADR-0024 §4) still applies.
+    """
+    on_platform = bool(env("KUBERNETES_SERVICE_HOST")) or (
+        gateway_url.rstrip("/") == PLATFORM_LLM_GATEWAY_URL.rstrip("/")
+    )
+    return "" if on_platform else DEFAULT_MODELS["anthropic"]
 
 
 def rag_dsn_from_env() -> str:

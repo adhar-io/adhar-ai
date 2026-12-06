@@ -214,11 +214,26 @@ class QdrantKnowledgeStore:
         self,
         origin: str,
         documents: list[Document],
-        chunks_by_doc: dict[str, list[Chunk]],
         embedder: Any = None,
+        prune: bool = True,
+        *,
+        chunks_by_doc: dict[str, list[Chunk]] | None = None,
         seen_doc_ids: set[str] | None = None,
     ) -> IngestReport:
         """Upsert by (doc_id, chunk_index), skipping unchanged content.
+
+        THE SAME CALL as `KnowledgeStore.ingest` — `(origin, documents,
+        embedder, prune=…)` — because `KnowledgeBase` calls whichever store it
+        was built with that way. Until 0.3.9 this took `chunks_by_doc` third,
+        so the knowledge base handed it the EMBEDDER as the chunk map and every
+        origin failed with `'GatewayEmbeddings' object has no attribute 'get'`:
+        with Qdrant configured, nothing was ever embedded and retrieval was
+        lexical only on every platform (found live, GCP 2026-12-06). Guard:
+        `test_the_knowledge_base_contract_reaches_the_qdrant_store`.
+
+        `chunks_by_doc` defaults to each document's own chunks; `prune` (the
+        pgvector store's spelling) forgets this origin's documents that are not
+        in `documents`, unless `seen_doc_ids` names the survivors explicitly.
 
         The three properties the pgvector store was built around are kept, and
         they are what separate a knowledge base that stays true from one that
@@ -241,6 +256,10 @@ class QdrantKnowledgeStore:
             report.error = self.status
             return report
         model = embedder_name(embedder)
+        if chunks_by_doc is None:
+            chunks_by_doc = {d.doc_id: d.chunks() for d in documents}
+        if seen_doc_ids is None and prune:
+            seen_doc_ids = {d.doc_id for d in documents}
 
         try:
             for doc in documents:

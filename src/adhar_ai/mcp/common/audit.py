@@ -20,6 +20,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 from ...clients.errors import BackendNotConfigured, NoObservabilityTenant, WriteNotPermitted
 from ...provenance import ORIGIN_LABEL_KEY, ORIGIN_LABEL_VALUE
+from .bound import bound_reply
 
 _logger = logging.getLogger("adhar_ai.audit")
 
@@ -170,6 +171,9 @@ def audited(access: str, domain: str) -> Callable[[F], F]:
                 _record(fn.__name__, access, domain, "error", started)
                 raise _expected(exc) from exc
             _record(fn.__name__, access, domain, "ok", started)
+            # Every reply, every domain: one too large to frame is not cut by
+            # the transport, it is lost (mcp/common/bound.py).
+            bounded = bound_reply(result)
             emit(
                 audit_id=audit_id,
                 tool=fn.__name__,
@@ -178,8 +182,9 @@ def audited(access: str, domain: str) -> Callable[[F], F]:
                 args=kwargs,
                 decision="ok",
                 duration_ms=round((time.monotonic() - started) * 1000, 1),
+                **({"truncated": True} if bounded is not result else {}),
             )
-            return result
+            return bounded
 
         return wrapper  # type: ignore[return-value]
 

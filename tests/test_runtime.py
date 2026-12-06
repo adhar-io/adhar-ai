@@ -11,7 +11,7 @@ import respx
 import yaml
 from fastapi.testclient import TestClient
 
-from adhar_ai.config import DEFAULT_MODELS, DOMAINS, PLATFORM_LLM_GATEWAY_URL, RuntimeEnv
+from adhar_ai.config import DOMAINS, PLATFORM_LLM_GATEWAY_URL, RuntimeEnv
 from adhar_ai.gateway.types import FunctionSpec, ToolSpec
 from adhar_ai.rag import Document
 from adhar_ai.rag.sources import DocsSource, classify_doc
@@ -598,7 +598,7 @@ async def test_gateway_client_posts_to_exactly_one_v1(base):
         route = respx.post(url).mock(
             return_value=httpx.Response(200, json=_answer("hi"))
         )
-        client = GatewayClient(base)
+        client = GatewayClient(base, default_model="local/default")
         await client.chat([], None, tenant="t")
         await client.aclose()
     assert route.called
@@ -611,13 +611,40 @@ async def test_every_completion_names_a_model():
         route = respx.post(f"{PLATFORM_LLM_GATEWAY_URL}/chat/completions").mock(
             return_value=httpx.Response(200, json=_answer("hi"))
         )
-        client = GatewayClient(PLATFORM_LLM_GATEWAY_URL)
+        client = GatewayClient(PLATFORM_LLM_GATEWAY_URL, default_model="local/default")
         await client.chat([], None, tenant="t")
         await client.chat([], None, tenant="t", model="local/qwen2.5")
         await client.aclose()
     bodies = [json.loads(call.request.content) for call in route.calls]
-    assert bodies[0]["model"] == DEFAULT_MODELS["anthropic"]
+    assert bodies[0]["model"] == "local/default"
     assert bodies[1]["model"] == "local/qwen2.5"
+
+
+async def test_no_configured_model_is_said_plainly_and_nothing_is_sent():
+    """The runtime must never INVENT a model name. It used to fall back to
+    `claude-sonnet-5`, which on a platform keyed for OpenRouter routes to the
+    Anthropic backend and fails with the provider's error about the wrong
+    thing — the class of failure the console's bare `default` produced on GCP
+    (2026-12-06): `default is not a valid model ID`."""
+    from adhar_ai.runtime.loop import AgentResult, ModelNotConfigured, explain_outcome
+
+    with respx.mock(assert_all_called=False) as router:
+        route = router.post(f"{PLATFORM_LLM_GATEWAY_URL}/chat/completions").mock(
+            return_value=httpx.Response(200, json=_answer("hi"))
+        )
+        client = GatewayClient(PLATFORM_LLM_GATEWAY_URL)
+        with pytest.raises(ModelNotConfigured, match="PRIMARY_MODEL"):
+            await client.chat([], None, tenant="t")
+        assert not route.called, "nothing may be sent with no model to name"
+        # A configured secondary is a configured model.
+        fallback = GatewayClient(PLATFORM_LLM_GATEWAY_URL, secondary_model="local/fast")
+        await fallback.chat([], None, tenant="t")
+        assert json.loads(route.calls[0].request.content)["model"] == "local/fast"
+        await client.aclose()
+        await fallback.aclose()
+    refused = ModelNotConfigured("no model is configured")
+    text = explain_outcome(AgentResult(kind="error", error=str(refused)))
+    assert "adhar ai key set" in text
 
 
 async def test_an_explicit_default_model_is_used_when_the_caller_names_none():
@@ -657,6 +684,63 @@ async def test_a_failing_primary_is_answered_by_the_secondary_model():
     assert models[:-1] == ["claude-sonnet-5"] * 2, "the primary gets its own retries first"
     assert client.fallbacks == {"secondary_answered": 1, "secondary_failed": 0}
     assert client.answered_by == {"local/default": 1}
+
+
+async def test_a_timed_out_primary_fails_over_after_ONE_attempt():
+    """A slow self-hosted primary must not be asked three times. Live on GCP
+    (2026-12-06) `local/default` on a CPU node took >300 s per agent step; three
+    timed-out attempts kept one chat waiting fifteen minutes before the external
+    secondary — which answers in two seconds — was asked at all."""
+    with respx.mock:
+        route = respx.post(f"{PLATFORM_LLM_GATEWAY_URL}/chat/completions").mock(
+            side_effect=lambda request: (
+                (_ for _ in ()).throw(httpx.ReadTimeout("slow model"))
+                if json.loads(request.content)["model"] == "local/default"
+                else httpx.Response(200, json=_answer("from the external model"))
+            )
+        )
+        client = GatewayClient(
+            PLATFORM_LLM_GATEWAY_URL,
+            default_model="local/default",
+            secondary_model="openai/gpt-4o-mini",
+            retry=RetryPolicy(attempts=3, base_delay=0.0, timeout=5.0),
+        )
+        payload = await client.chat([], None, tenant="t")
+        # Streaming callers take the same shortcut: no second, non-streamed
+        # attempt on the model that just timed out.
+        streamed = await client.chat([], None, tenant="t", on_delta=lambda kind, text: None)
+        await client.aclose()
+    assert payload["choices"][0]["message"]["content"] == "from the external model"
+    assert streamed["choices"][0]["message"]["content"] == "from the external model"
+    models = [json.loads(c.request.content)["model"] for c in route.calls]
+    assert models == ["local/default", "openai/gpt-4o-mini"] * 2
+
+
+async def test_with_no_secondary_a_timeout_is_still_retried():
+    with respx.mock:
+        route = respx.post(f"{PLATFORM_LLM_GATEWAY_URL}/chat/completions").mock(
+            side_effect=httpx.ReadTimeout("slow model")
+        )
+        client = GatewayClient(
+            PLATFORM_LLM_GATEWAY_URL,
+            default_model="local/default",
+            retry=RetryPolicy(attempts=3, base_delay=0.0, timeout=5.0),
+        )
+        with pytest.raises(httpx.ReadTimeout):
+            await client.chat([], None, tenant="t")
+        await client.aclose()
+    assert route.call_count == 3
+
+
+def test_the_completion_timeout_is_configurable(monkeypatch):
+    monkeypatch.setenv("ADHAR_AI_LLM_TIMEOUT_SECONDS", "900")
+    client = GatewayClient(PLATFORM_LLM_GATEWAY_URL)
+    assert client.retry.timeout == 900.0
+    # ...and the HTTP client's read timeout follows it, or it cuts the attempt
+    # short at its own default first (seen live: ReadTimeout at 300 s).
+    assert client._http().timeout.read == 900.0
+    monkeypatch.delenv("ADHAR_AI_LLM_TIMEOUT_SECONDS")
+    assert GatewayClient(PLATFORM_LLM_GATEWAY_URL).retry.timeout == 300.0
 
 
 async def test_a_budget_refusal_is_never_retried_on_the_secondary():

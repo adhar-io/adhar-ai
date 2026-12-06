@@ -1325,15 +1325,19 @@ async def _chore_loop(app: FastAPI) -> None:
 async def _reconnect_loop(app: FastAPI) -> None:
     """Rebuild MCP sessions for domains that have none.
 
-    Runs in the lifespan task on purpose: anyio ties a session's cancel scope to
-    the task that opened it, so the rebuild has to happen where the original
-    connect did, not inside whichever request noticed the failure.
+    Runs as its OWN task (created next to the other pollers), not in the
+    lifespan task — and that is safe because every MCP session is held by a
+    dedicated owner task inside the toolbox (`MCPToolbox._own`). This docstring
+    used to claim the opposite: that the loop ran in the lifespan task so the
+    rebuild happened "where the original connect did". It never did, and the
+    sessions WERE opened in the lifespan task, so the first reconnect closed a
+    lifespan-owned cancel scope from here and cancelled the lifespan itself — the
+    runtime then drained and refused every run (GCP, 2026-12-06).
 
-    A domain becomes eligible only after a call through it has actually failed
-    (or it never connected). There is deliberately no liveness probe of healthy
-    sessions — see `MCPToolbox.reconnect` for why one cannot be issued safely
-    from here — so a server that dies is noticed by the first call that tries to
-    use it, and recovered on the next sweep.
+    A domain becomes eligible only after a call through it has failed, its
+    session ended, or it never connected. There is no liveness probe of healthy
+    sessions: a server that dies is noticed by its owner task (or the first call
+    that tries it) and recovered on the next sweep.
     """
     while True:
         await asyncio.sleep(MCP_RECONNECT_SECONDS)
