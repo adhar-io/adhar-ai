@@ -11,7 +11,7 @@
 [![Adhar AI](https://img.shields.io/badge/adhar--ai-0.3.7-blue?logo=data:image/svg+xml;base64,PHN2ZyB3aWR0aD0iMjQiIGhlaWdodD0iMjQiIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0ibm9uZSIgeG1sbnM9Imh0dHA6Ly93d3cudzMub3JnLzIwMDAvc3ZnIj48cGF0aCBkPSJNMTIgMkw0IDhWMTVDNCAxOC4zMSA2LjY5IDIxIDEwIDIxQzEzLjMxIDIxIDE2IDE4LjMxIDE2IDE1VjhMMTIgMloiIGZpbGw9IndoaXRlIi8+PC9zdmc+)](https://github.com/adhar-io/adhar-ai/releases)
 [![MCP](https://img.shields.io/badge/MCP-native-7C3AED?logo=anthropic)](https://modelcontextprotocol.io)
 [![Python](https://img.shields.io/badge/python-3.12%2B-blue?logo=python&logoColor=white)](https://www.python.org)
-[![Tools](https://img.shields.io/badge/governed_tools-29-blue)](contract/tools.json)
+[![Tools](https://img.shields.io/badge/governed_tools-37-blue)](contract/tools.json)
 [![License](https://img.shields.io/badge/license-Apache%202.0-green?logo=apache)](LICENSE)
 [![Slack](https://img.shields.io/badge/slack-join_community-4A154B?logo=slack)](https://join.slack.com/t/adhar-io/shared_invite/zt-4e93jrspf-HpEo6FRHwi1LA05TEJUCVg)
 
@@ -93,18 +93,35 @@ the two.
 
 | Domain | 👀 Read tools | ✍️ Write tools (PR-only) |
 |---|---|---|
-| `cluster` | `list_pods`, `describe`, `get_events`, `logs`, `resource_health`, `list_resources`, `insights` | — |
+| `cluster` | `list_pods`, `describe`, `get_events`, `logs`, `resource_health`, `list_resources`, `insights`, `models` | — |
 | `gitops` | `app_status`, `sync_status`, `app_diff` | `propose_change` |
 | `provision` | `list_xrs`, `xr_status` | `propose_xr` |
-| `observability` | `promql`, `logql`, `traceql`, `slo_burn`, `correlate` | — |
+| `observability` | `promql`, `logql`, `traceql`, `slo_burn`, `correlate`, `model_metrics` | — |
 | `security` | `findings`, `policy_explain`, `posture` | `propose_exception` |
 | `cost` | `cost_by`, `budget_status`, `showback` | — |
 | `catalog` | `search_packages`, `template_params` | `scaffold` |
 | `delivery` | `pipeline_runs`, `pipeline_run`, `builds`, `build_logs`, `promotions`, `previews` | — |
 
-**35 tools across 8 domains, 4 of them writes.** There is deliberately no
+**37 tools across 8 domains, 4 of them writes.** There is deliberately no
 `kubectl_apply`, `argo_sync`, `helm_install` or cloud-mutation tool, and a test
 asserts each of those names is absent from every domain.
+
+The two newest answer for the platform's **own** models (`ai/adhar-models`).
+`models` lists every `Model` XR with its served names, engine, node, readiness
+and serving pods, and flags the ones that are a finding — not Ready, OOMKilled,
+crash looping, or Pending for capacity, with the scheduler's own reason.
+`model_metrics` reads tokens per second, running and queued requests,
+time-to-first-token p95 and KV-cache use from what the engines actually export;
+llama.cpp has no TTFT histogram or KV gauge, so those read `not exported`, never
+zero. Deploying or removing a model stays a configuration change in the platform
+repo, and the tool says so rather than inventing an apply path.
+
+Telemetry reads are **tenant-scoped**. Loki, Mimir and Tempo keep one tenant per
+organisation, and `X-Scope-OrgID` is decided from the caller's validated token —
+platform staff read every tenant, a member reads the organisations their groups
+name, anyone else gets none — never from a tool argument
+(`ADHAR_AI_TELEMETRY_TENANT=caller` in the platform; empty for single-tenant
+local backends).
 
 `delivery` is the newest domain and the one that closed the widest gap. The
 others could say a Deployment was unhealthy, an Application OutOfSync, an image
@@ -162,7 +179,7 @@ PR is the stage's decision, not the model's.
 
 ## 🧑‍🚀 Specialist agents, durable work and quiet automation
 
-A single assistant with thirty-five tools answers every question the same
+A single assistant with thirty-seven tools answers every question the same
 average way. Eight specialists do not, and none of them can do more than the one
 assistant could — one per stage of platform work:
 
@@ -234,7 +251,7 @@ writes the missing runbook from.
 
 ## 🧭 Every user, every stage — and a test that proves it
 
-An assistant with thirty-five tools still fails the person who never finds out
+An assistant with thirty-seven tools still fails the person who never finds out
 that any of it applies to them. Two failures look identical from outside: the
 capability is **absent** (nobody wired a tool, which is what every question
 about a failed build used to be), or it is **unreachable** — it exists and the
@@ -323,6 +340,7 @@ clients are wired up.
 | `GET /healthz` | posture: connected MCP servers, grounding mode, auth, findings store |
 | `GET /config` | the effective autonomy policy, read back |
 | `POST /chat` | one agent run, routed to a specialist — an answer, or a proposed pull request |
+| `POST /agui` | the same run streamed as [AG-UI](https://docs.ag-ui.com) events over SSE — steps, tokens and tool calls as they happen |
 | `POST /operators/{name}/event` | operator webhook (Alertmanager, ArgoCD notifications) |
 | `GET /findings` | what the operators concluded |
 | `GET /knowledge` | what the knowledge base holds, by origin and kind |
@@ -340,6 +358,12 @@ clients are wired up.
 | `GET /assist` | who it helps, at which stage, with what — and where the gaps are |
 | `GET /coverage` | what it could not answer — the queue of runbooks to write |
 
+`/agui` exists because `/chat` answers once the run is over: right for Slack and
+the CLI, wrong for someone watching a chat panel through a minute of silence.
+It reveals no more than `/chat` does — tool names, arguments and decisions, never
+raw tool output — and its `RUN_FINISHED.result` is the `/chat` body. The Console
+streams through it when `/healthz` lists it under `protocols`.
+
 `/healthz` is the only one left open — it is the readiness probe, and it
 presents no credential. Everything else is gated, so
 `ADHAR_AI_REQUIRE_AUTH=true` closes every route that carries cluster detail.
@@ -355,7 +379,7 @@ safe to leave running on a bad one.
 
 | Concern | What is there |
 |---|---|
-| 📊 **Observability** | `/metrics` on every component, two ServiceMonitors, a 12-panel Grafana dashboard, optional OTel tracing with GenAI semantic conventions |
+| 📊 **Observability** | `/metrics` on every component, two ServiceMonitors, a 12-panel Grafana dashboard, OTel tracing with GenAI semantic conventions — to any OTLP collector and to Langfuse (the `tracing` extra, installed in the image; absent means off) |
 | 💰 **Cost** | tokens and realized spend per model, and a refusal to *estimate* cost when the gateway does not report it |
 | 🔁 **Resilience** | retry with full jitter on what is worth retrying, per-dependency circuit breakers, timeouts on everything outbound |
 | 🚦 **Admission** | per-caller rate limiting, idempotent operator webhooks, graceful draining on SIGTERM |
@@ -430,6 +454,16 @@ on, and every grounding block names its source *and* which path found it.
 
 `local` — no key. The model runs on the platform (`ai/llm-d`: vLLM behind the llm-d router with an agentgateway sidecar — **Qwen3.6-27B-FP8 on one GPU**, or Qwen2.5-0.5B on CPU) and agentgateway routes every `local/*` model name there. Both profiles answer to `local/default`. The hosted key stays **primary**; `ADHAR_AI_LLM_SECONDARY_MODEL=local/default` (set by the platform manifests) makes the self-hosted model the **secondary** every agentic feature falls back to when the primary fails — never on a budget or policy refusal — and `/healthz` → `llm.answered_by` says which one answered. `ADHAR_AI_LLM_PROVIDER=local` makes it primary instead.
 
+**Platform-served models.** When the platform serves its own catalogue
+(`ai/adhar-models`: vLLM on GPU or llama.cpp on CPU, on a dedicated models node
+pool), the runtime can route its *small* completions and its embeddings there
+too. `ADHAR_AI_FAST_MODEL=local/fast` names the model for query rewrite and
+rerank, `ADHAR_AI_EMBEDDING_MODEL=local/embedding` is sent as `model` on
+`/v1/embeddings`, and `ADHAR_AI_MODELS_ENABLED=true` lets the assistant say
+which model answered and whether it is self-hosted. All three empty is the
+previous behaviour exactly: the primary model for everything, and the gateway's
+own embeddings route.
+
 Everything here speaks `/v1/chat/completions` and `/v1/models` to whatever
 gateway `LLM_GATEWAY_URL` points at, and **always names a model in the body**.
 Which backend that model reaches depends on which gateway is in front:
@@ -477,7 +511,7 @@ and what to expect at each step — is **[docs/GETTING_STARTED.md](docs/GETTING_
 |---|---|
 | 🚀 **[Getting Started](docs/GETTING_STARTED.md)** | From `uv sync` to a grounded answer to an opened PR, step by step |
 | 🏛️ **[Architecture](docs/ARCHITECTURE.md)** | How the three components, the eight servers and the data plane fit together |
-| 🧰 **[Tool Reference](docs/TOOLS.md)** | Every one of the 35 tools: arguments, backend, failure mode |
+| 🧰 **[Tool Reference](docs/TOOLS.md)** | The tools: arguments, backend, failure mode |
 | 🔌 **[Connect a client](docs/CONNECT.md)** | Claude Code, Cursor, Claude Desktop or your own agent on the Adhar MCP endpoint, in one command |
 | 🧠 **[Knowledge Base](docs/KNOWLEDGE.md)** | What the agent knows, how it stays current, and how it learns |
 | 🤖 **[Agents & Automation](docs/AGENTS.md)** | The specialist roster, the persona × stage map, durable tasks, approvals, chores and journeys |
@@ -493,7 +527,7 @@ and what to expect at each step — is **[docs/GETTING_STARTED.md](docs/GETTING_
 
 ```bash
 uv sync --extra rag
-uv run pytest -q                       # 663 tests (686 with a database)
+uv run pytest -q                       # 746 tests (770 with a database)
 uv run ruff check src tests
 uv run mypy src
 uv run adhar-ai tools | diff -u contract/tools.json -   # the Go-CLI contract
@@ -538,11 +572,11 @@ ADHAR_AI_RAG_DSN=postgresql://adhar_ai:adhar_ai@127.0.0.1:15432/adhar_ai_rag \
 Checks the knowledge base against a **real pgvector**: schema, ingestion from
 every source, incrementality, hybrid retrieval, exact-identifier lookup,
 immediate note availability, feedback ranking and deletion propagation. The same
-database makes the 13 skipped tests run:
+database makes the 24 skipped database tests run:
 
 ```bash
 ADHAR_AI_TEST_DSN=postgresql://adhar_ai:adhar_ai@127.0.0.1:15432/adhar_ai_rag \
-  uv run pytest -q                     # 279 passed
+  uv run pytest -q                     # 770 passed
 ```
 
 `LLM_GATEWAY_URL` defaults to the platform data plane
@@ -633,7 +667,7 @@ Phase 3 agentic entry.
 
 | Capability | Status |
 |---|---|
-| MCP-native tools, 8 domains, PR-only writes | ✅ 663 tests, 686 with a database |
+| MCP-native tools, 8 domains, PR-only writes | ✅ 746 tests, 770 with a database |
 | Federated MCP over streamable HTTP at `/mcp` | ✅ verified against the Host headers a Pod actually receives |
 | GitOps-safe runtime, four-rung autonomy ladder | ✅ each rung behaviourally distinct and tested |
 | Authentication on the runtime's own surface | ✅ Keycloak JWT, webhook token, outbound service-account token |
@@ -654,6 +688,9 @@ Phase 3 agentic entry.
 | GPU run of the `ai/vllm` profile | ⏳ needs a GPU node pool |
 | Self-hosted inference via `ai/llm-d` (router + agentgateway sidecar → vLLM), CPU profile and Qwen3.6-27B-FP8 GPU profile, wired as the secondary model of every agentic feature | ⏳ CPU profile ran 2026-09-24; GPU profile and the fallback path await a GPU cluster |
 | Tool re-discovery without a runtime restart (`MCPToolbox.refresh()`) | ✅ unit-tested (a rolled MCP server used to need a restart) |
+| Streaming runs over AG-UI (`POST /agui`) | ✅ unit-tested: same tools and read-only pinning as `/chat`, its payload on `RUN_FINISHED`, tool decisions but never tool output |
+| Platform-served models (`models`, `model_metrics`, `local/fast`, `local/embedding`) | ✅ unit-tested against vLLM and llama.cpp metric shapes; ⏳ awaits a cluster with the models pool |
+| Per-organisation telemetry tenancy (`X-Scope-OrgID` from the caller's token) | ✅ unit-tested for staff, members, the runtime's own client and strangers |
 
 ### What a live run proved
 
