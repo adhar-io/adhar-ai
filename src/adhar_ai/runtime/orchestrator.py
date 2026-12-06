@@ -32,6 +32,7 @@ from typing import Any
 
 from ..observability import metrics
 from .agents import GENERALIST, AgentRegistry, HandoffError, check_handoff
+from .agui import notify
 from .autonomy import RuntimeConfig, lower_of
 from .loop import AgentResult, Session, run
 from .tasks import PlanStep, Task, TaskError
@@ -159,6 +160,7 @@ class Orchestrator:
         tenant: str = "",
         model: str = "",
         persist: bool = True,
+        observer: Any = None,
     ) -> Answer:
         """Drive a task to a terminal state and report what the run produced.
 
@@ -173,6 +175,10 @@ class Orchestrator:
         a row for it is pure cost — chat traffic would fill the table and bury
         the long-running work `/tasks` exists to show. The run is still in the
         audit stream, which is the record.
+
+        `observer` hears the run as it happens (runtime/agui.py); it is handed
+        to every agent the task passes through, so a handoff streams as one
+        run with a change of speaker rather than as two.
         """
         outcome = Answer(task=task)
         for _ in range(len(self.registry.names) + 1):
@@ -181,7 +187,12 @@ class Orchestrator:
                 task.hand_to(agent_name, "routed")
 
             handed, attempt = await self._run_once(
-                task, bearer=bearer, tenant=tenant, model=model, persist=persist
+                task,
+                bearer=bearer,
+                tenant=tenant,
+                model=model,
+                persist=persist,
+                observer=observer,
             )
             if attempt is not None:
                 outcome.result = attempt.result
@@ -208,6 +219,7 @@ class Orchestrator:
         tenant: str = "",
         model: str = "",
         persist: bool = True,
+        observer: Any = None,
     ) -> tuple[Task | None, _Attempt | None]:
         """One agent's attempt.
 
@@ -217,6 +229,7 @@ class Orchestrator:
         """
         agent = self.registry.get(task.agent or GENERALIST)
         stage = self.ceiling_for(task, agent.name)
+        notify(observer, "agent_selected", agent.name, stage)
 
         # Resolved BEFORE grounding, because grounding already spends
         # completions: the query rewrite and the rerank go through the same
@@ -275,6 +288,7 @@ class Orchestrator:
             # conversation it came from; one raised by a chore has none.
             history=conversation.history() if conversation else [],
             history_note=conversation.context_note() if conversation else "",
+            observer=observer,
         )
 
         prompt = task.prompt
@@ -389,12 +403,25 @@ def _parse_handoff(text: str) -> tuple[str, str] | None:
     return (body.strip().strip("`"), "no reason given") if body else None
 
 
-async def plan_first(orchestrator: Orchestrator, task: Task) -> bool:
+async def plan_first(
+    orchestrator: Orchestrator,
+    task: Task,
+    *,
+    bearer: str = "",
+    tenant: str = "",
+    model: str = "",
+) -> bool:
     """Write a plan and wait, when the stage is high enough to warrant it.
 
     Returns whether the task is now waiting. At `read-only` and `suggest` this
     does nothing: those runs are already reviewable because nothing happens
     without a pull request somebody merges.
+
+    `bearer`, `tenant` and `model` are the interactive caller's, as in
+    `Orchestrator.answer`: planning spends a completion, and a person's plan
+    should reach the gateway as that person. Without one the runtime's own
+    service-account token is presented — before, planning sent none at all,
+    which a Strict-JWT gateway refuses.
     """
     agent_name = orchestrator.route(task)
     stage = orchestrator.ceiling_for(task, agent_name)
@@ -408,10 +435,12 @@ async def plan_first(orchestrator: Orchestrator, task: Task) -> bool:
     session = Session(
         autonomy="read-only",  # planning never acts
         allowed_tools=orchestrator.registry.get(agent_name).tools,
-        tenant=f"agent:{agent_name}",
+        tenant=tenant or f"agent:{agent_name}",
+        model=model or None,
         trigger=task.trigger,
         max_steps=4,
         write_policy=orchestrator.config.write_policy,
+        bearer=bearer or await orchestrator._bearer(),
     )
     instruction = (
         "Write a short numbered plan for the task below. One line per step, each "

@@ -3,6 +3,7 @@
     GET  /healthz                   liveness/readiness (the manifest probes this)
     GET  /config                    the effective autonomy policy (read-back)
     POST /chat                      one agent run -> answer or proposed PR
+    POST /agui                      the same run, streamed as AG-UI events (SSE)
     POST /operators/{name}/event    operator webhook (Alertmanager, ArgoCD, cron)
     GET  /findings                  recent findings the operators produced
     GET  /knowledge                 what the knowledge base holds, by origin
@@ -28,7 +29,7 @@ from typing import Any
 
 from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi import Path as PathParam
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel
 
 from .. import build_info
@@ -37,6 +38,7 @@ from ..observability import METRICS_CONTENT_TYPE, metrics, setup_tracing
 from ..platform_models import ModelIdentity
 from ..provenance import ORIGIN_LABEL_KEY, ORIGIN_LABEL_VALUE
 from .agents import AgentRegistry
+from .agui import KEEPALIVE_SECONDS, AguiEmitter, AguiRunObserver, encode, parse_run_input
 from .assist import PERSONA_NAMES, STAGE_NAMES, persona_for
 from .assist import offers as assist_offers
 from .assist import report as assist_report
@@ -57,7 +59,7 @@ from .journeys import parse as parse_journey
 from .journeys import render as render_journey
 from .loop import GatewayClient
 from .operators import REGISTRY, OperatorContext
-from .orchestrator import Orchestrator, plan_first
+from .orchestrator import PLAN_FIRST_STAGES, Orchestrator, plan_first
 from .sessions import ConversationStore
 from .store import FindingStore
 from .tasks import PlanStep, Task, TaskQueue, TaskStore
@@ -402,6 +404,9 @@ def create_app(
                     "rate_limit": app.state.limiter.snapshot(),
                     "idempotency": app.state.idempotency.snapshot(),
                 },
+                # What a client can feature-detect instead of probing: the
+                # console streams through `/agui` when it is listed here.
+                "protocols": {"chat": "/chat", "agui": "/agui"},
                 ORIGIN_LABEL_KEY: ORIGIN_LABEL_VALUE,
             }
         )
@@ -488,28 +493,146 @@ def create_app(
                 status_code=503,
                 detail={"error": task.error or "no agent produced an answer"},
             )
+        return _answer_payload(app, task, answer, principal, body.session)
 
-        payload = answer.result.as_dict()
-        payload["agent"] = answer.agent
-        payload["routing_confidence"] = answer.confidence
-        payload["grounded_on"] = [
-            block.split("\n", 1)[0].lstrip("# ") for block in answer.grounding
-        ]
-        payload["principal"] = principal.as_dict()
-        payload["autonomy"] = app.state.orchestrator.ceiling_for(task, answer.agent)
-        # Returned so a caller can say whether this grounding helped; POST them
-        # back to /feedback and the store learns which chunks are worth ranking.
-        payload["grounding_chunk_ids"] = answer.chunk_ids
-        # The orchestrator already recorded the turn and the coverage gap —
-        # doing either again here would double-count both.
-        conversation = (
-            app.state.conversations.get(body.session, principal.subject)
-            if body.session
-            else None
+    @app.post("/agui")
+    async def agui_run(request: Request, body: Any = Body(...)) -> StreamingResponse:
+        """One agent run, streamed as AG-UI events over SSE.
+
+        The SAME run as `/chat` — same roster, same autonomy narrowing, same
+        caller bearer to the gateway, same rate limit and drain, same audit
+        record — in the shape a chat panel needs: steps, tool calls and tokens
+        as they happen instead of one document at the end. `RUN_FINISHED`'s
+        `result` is exactly `/chat`'s response body.
+
+        It differs from `/chat` in one respect, deliberately: at a stage that
+        plans first (`approve-to-apply`, `scoped`) it does what `/tasks` does —
+        writes a plan, saves the task as `awaiting_approval` and finishes with
+        an AG-UI interrupt naming the task. `/tasks/{id}/approve` releases it.
+        `/chat` predates the approval gate and answers straight through; a
+        surface built for people should not.
+
+        Refusals that can be decided up front — authentication, a malformed
+        input, an unknown autonomy level, a rate limit, draining — are ordinary
+        HTTP errors before any event is written. Everything after that is a
+        `RUN_ERROR` event.
+        """
+        principal: Principal = policy.principal(request)
+        try:
+            run_input = parse_run_input(body)
+            requested = run_input.autonomy or config.default_autonomy
+            autonomy = principal.ceiling(lower_of(requested, config.default_autonomy))
+        except ValueError as exc:  # AutonomyError is a ValueError
+            raise HTTPException(status_code=422, detail={"error": str(exc)}) from exc
+        _admit(app, principal.subject)
+
+        task = Task(
+            prompt=run_input.prompt,
+            agent=run_input.agent,
+            requester=principal.subject,
+            autonomy=autonomy,
+            trigger="chat",
+            session=run_input.thread_id,
         )
-        if conversation is not None:
-            payload["session"] = conversation.as_dict()
-        return payload
+        tenant = (
+            principal.subject
+            if principal.authenticated
+            else (run_input.user or run_input.thread_id or "anonymous")
+        )
+        emitter = AguiEmitter(run_input.thread_id, run_input.run_id)
+        observer = AguiRunObserver(emitter)
+
+        async def produce() -> None:
+            emitter.run_started()
+            orchestrator: Orchestrator = app.state.orchestrator
+            try:
+                with app.state.drain:
+                    bearer = await policy.bearer_for(principal)
+                    observer.start(task.autonomy)
+                    agent_name = orchestrator.route(task)
+                    stage = orchestrator.ceiling_for(task, agent_name)
+                    if stage in PLAN_FIRST_STAGES:
+                        emitter.step_started("plan")
+                        observer.agent_selected(agent_name, stage)
+                        waiting = await plan_first(
+                            orchestrator, task, bearer=bearer, tenant=tenant, model=run_input.model
+                        )
+                        emitter.step_finished("plan")
+                        if waiting:
+                            await app.state.tasks.save(task)
+                            conversation = app.state.conversations.open(
+                                run_input.thread_id, principal.subject
+                            )
+                            conversation.task_ids.append(task.id)
+                            observer.finish("", phase="awaiting-approval")
+                            emitter.run_finished(
+                                result={
+                                    "status": "awaiting_approval",
+                                    "task": task.as_dict(),
+                                    "principal": principal.as_dict(),
+                                    "autonomy": task.autonomy,
+                                },
+                                outcome=_approval_interrupt(task),
+                            )
+                            return
+                    answer = await orchestrator.answer(
+                        task,
+                        bearer=bearer,
+                        tenant=tenant,
+                        model=run_input.model,
+                        persist=False,
+                        observer=observer,
+                    )
+                if answer.result is None:
+                    observer.finish("", phase="error")
+                    emitter.run_error(
+                        task.error or "no agent produced an answer", code="no_answer"
+                    )
+                    return
+                observer.finish(
+                    answer.result.text,
+                    phase="error" if answer.result.kind == "error" else "done",
+                )
+                emitter.run_finished(
+                    result=_answer_payload(app, task, answer, principal, run_input.thread_id)
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - becomes a RUN_ERROR, not a dead socket
+                log.warning("agui run %s failed: %s", run_input.run_id, exc)
+                emitter.run_error(f"{type(exc).__name__}: {exc}", code="runtime_error")
+            finally:
+                emitter.close()
+
+        async def frames():
+            worker = asyncio.create_task(produce())
+            try:
+                while True:
+                    try:
+                        event = await asyncio.wait_for(
+                            emitter.queue.get(), timeout=KEEPALIVE_SECONDS
+                        )
+                    except TimeoutError:
+                        # An SSE comment: ignored by every client, and enough
+                        # to stop a proxy closing a quiet connection.
+                        yield b": keepalive\n\n"
+                        continue
+                    if event is None:
+                        break
+                    yield encode(event)
+            finally:
+                # The client went away (or the stream ended): never leave a run
+                # spending tokens for nobody.
+                if not worker.done():
+                    worker.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await worker
+
+        return StreamingResponse(
+            frames(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+        )
 
     @app.post("/operators/{name}/event")
     async def operator_event(
@@ -935,6 +1058,57 @@ def create_app(
         return {"count": len(rows), "findings": [f.model_dump() for f in rows[:limit]]}
 
     return app
+
+
+def _answer_payload(
+    app: FastAPI, task: Task, answer: Any, principal: Principal, session: str | None
+) -> dict[str, Any]:
+    """`/chat`'s response body, which is also `/agui`'s `RUN_FINISHED.result`."""
+    payload = answer.result.as_dict()
+    payload["agent"] = answer.agent
+    payload["routing_confidence"] = answer.confidence
+    payload["grounded_on"] = [
+        block.split("\n", 1)[0].lstrip("# ") for block in answer.grounding
+    ]
+    payload["principal"] = principal.as_dict()
+    payload["autonomy"] = app.state.orchestrator.ceiling_for(task, answer.agent)
+    # Returned so a caller can say whether this grounding helped; POST them
+    # back to /feedback and the store learns which chunks are worth ranking.
+    payload["grounding_chunk_ids"] = answer.chunk_ids
+    # The orchestrator already recorded the turn and the coverage gap —
+    # doing either again here would double-count both.
+    conversation = (
+        app.state.conversations.get(session, principal.subject) if session else None
+    )
+    if conversation is not None:
+        payload["session"] = conversation.as_dict()
+    return payload
+
+
+def _approval_interrupt(task: Task) -> dict[str, Any]:
+    """The AG-UI interrupt outcome for a task waiting on a human.
+
+    `id` is the task id: the one handle `/tasks/{id}/approve` takes. The plan
+    is what the approver is agreeing to, so it travels in full.
+    """
+    return {
+        "type": "interrupt",
+        "interrupts": [
+            {
+                "id": task.id,
+                "reason": "approval",
+                "message": task.waiting_on or "a plan is waiting for approval",
+                "metadata": {
+                    "taskId": task.id,
+                    "agent": task.agent,
+                    "autonomy": task.autonomy,
+                    "prompt": task.prompt[:400],
+                    "plan": [step.description for step in task.plan],
+                    "approve": f"/tasks/{task.id}/approve",
+                },
+            }
+        ],
+    }
 
 
 def _admit(app: FastAPI, principal: str) -> None:

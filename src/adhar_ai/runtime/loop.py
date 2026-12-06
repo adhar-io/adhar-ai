@@ -17,18 +17,20 @@ from __future__ import annotations
 import json
 import logging
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
 
-from ..config import DEFAULT_MODELS, openai_v1_base
+from ..config import DEFAULT_MODELS, env, openai_v1_base
 from ..gateway.types import Message, ToolCall, ToolSpec
 from ..mcp.common.audit import emit, new_audit_id
 from ..observability import metrics, tracing
 from ..platform_models import ModelIdentity
 from ..resilience import BreakerRegistry, RetryPolicy, call_with_resilience
 from ..safety import CredentialScanner, ModelPolicy
+from .agui import notify
 from .autonomy import RuntimeConfig, WritePolicy, rank
 from .toolbox import MCPToolbox
 
@@ -172,6 +174,11 @@ class Session:
     #: metric label, so it is a CLOSED set — never a user id, which would make
     #: the cardinality unbounded and eventually take Prometheus down.
     trigger: str = "chat"
+    #: Notified as the run progresses — steps, model tokens, tool calls — by a
+    #: streaming caller (`POST /agui`, runtime/agui.py). `None` for every other
+    #: caller, and the loop behaves exactly as it did before observers existed.
+    #: Observation never changes what the run is allowed to do.
+    observer: Any = None
 
     @property
     def may_write(self) -> bool:
@@ -249,6 +256,7 @@ class GatewayClient:
         scanner: CredentialScanner | None = None,
         models: ModelPolicy | None = None,
         secondary_model: str = "",
+        stream: bool | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         #: The base URL with exactly one `/v1`, whichever shape was configured.
@@ -284,6 +292,12 @@ class GatewayClient:
         #: question with an answer rather than a guess.
         self.answered_by: dict[str, int] = {}
         self.fallbacks: dict[str, int] = {"secondary_answered": 0, "secondary_failed": 0}
+        #: Whether a caller that asks for tokens as they arrive (`/agui`) gets
+        #: them: `stream: true` to the gateway. Off, a streamed run still
+        #: streams its steps and tool calls and reveals each completion whole.
+        self.streams = stream if stream is not None else (
+            env("ADHAR_AI_STREAM_TOKENS", default="true").lower() not in ("0", "false", "no")
+        )
 
     def secondary_for(self, model: str) -> str:
         """The model to try when `model` fails, or "" when there is none.
@@ -315,7 +329,20 @@ class GatewayClient:
         model: str | None = None,
         max_tokens: int = 4096,
         bearer: str = "",
+        on_delta: Callable[[str, str], None] | None = None,
     ) -> dict[str, Any]:
+        """One completion, in the OpenAI response shape.
+
+        With `on_delta`, the gateway is asked to stream (`stream: true`) and
+        each content or reasoning fragment is passed to it as it arrives —
+        `("text", "...")` or `("reasoning", "...")`; the return value is the
+        same assembled payload either way. A streaming attempt that fails
+        BEFORE any fragment was forwarded is retried as an ordinary
+        completion, so a gateway that cannot stream costs one round trip and
+        nothing else. One that fails mid-stream is not retried or failed over:
+        the caller has already shown those tokens, and a second answer under
+        them would read as one garbled reply.
+        """
         if not self.api_base:
             raise RuntimeError("LLM_GATEWAY_URL is not set; the agent loop cannot run")
         messages, masked = self.scanner.scrub_messages(messages)
@@ -354,6 +381,28 @@ class GatewayClient:
             # per-group token budget. Omitting it is a 401 in the platform; the
             # bundled local-dev gateway ignores it.
             headers["Authorization"] = f"Bearer {bearer}"
+
+        if on_delta is not None and self.streams:
+            progress = {"started": False}
+            try:
+                payload = await self._complete(
+                    body, headers, chosen, tenant, max_tokens, on_delta=on_delta, progress=progress
+                )
+            except (BudgetExhausted, ModelNotAllowed, GatewayRefused, StreamInterrupted):
+                raise
+            except Exception as exc:
+                if progress["started"]:
+                    raise
+                log.info(
+                    "streamed completion from %s failed before any token (%s: %s); "
+                    "asking again without streaming",
+                    chosen,
+                    type(exc).__name__,
+                    str(exc)[:200],
+                )
+            else:
+                self.answered_by[chosen] = self.answered_by.get(chosen, 0) + 1
+                return payload
 
         try:
             payload = await self._complete(body, headers, chosen, tenant, max_tokens)
@@ -400,6 +449,8 @@ class GatewayClient:
         chosen: str,
         tenant: str,
         max_tokens: int,
+        on_delta: Callable[[str, str], None] | None = None,
+        progress: dict[str, bool] | None = None,
     ) -> dict[str, Any]:
         """One model's completion, with its retries, breaker, metrics and span.
 
@@ -412,6 +463,8 @@ class GatewayClient:
         """
 
         async def attempt() -> dict[str, Any]:
+            if on_delta is not None:
+                return await self._stream_once(body, headers, on_delta, progress or {})
             resp = await self._http().post(
                 f"{self.api_base}/chat/completions", json=body, headers=headers
             )
@@ -458,6 +511,141 @@ class GatewayClient:
             metrics.record_usage(chosen, usage)
             tracing.set_response(current, payload)
             return payload
+
+    async def _stream_once(
+        self,
+        body: dict[str, Any],
+        headers: dict[str, str],
+        on_delta: Callable[[str, str], None],
+        progress: dict[str, bool],
+    ) -> dict[str, Any]:
+        """One streamed attempt, assembled into the non-streaming response shape.
+
+        A gateway that answers a `stream: true` request with plain JSON (some
+        OpenAI-compatible servers ignore the flag) is read as an ordinary
+        completion. Once a fragment has been forwarded, any failure becomes
+        `StreamInterrupted`, which is not retryable: a retry would forward the
+        same opening tokens a second time.
+        """
+        try:
+            async with self._http().stream(
+                "POST",
+                f"{self.api_base}/chat/completions",
+                json={**body, "stream": True},
+                headers=headers,
+            ) as resp:
+                if resp.status_code == 429:
+                    await resp.aread()
+                    raise BudgetExhausted(resp.text)
+                if resp.status_code in (401, 403):
+                    await resp.aread()
+                    raise GatewayRefused(
+                        f"{resp.status_code} {resp.text.strip()[:200] or resp.reason_phrase}"
+                    )
+                if resp.status_code >= 400:
+                    await resp.aread()
+                    resp.raise_for_status()
+                if "text/event-stream" not in resp.headers.get("content-type", ""):
+                    await resp.aread()
+                    return dict(resp.json())
+                return await _assemble_stream(resp, on_delta, progress)
+        except (BudgetExhausted, GatewayRefused, StreamInterrupted):
+            raise
+        except Exception as exc:
+            if progress.get("started"):
+                raise StreamInterrupted(f"{type(exc).__name__}: {exc}") from exc
+            raise
+
+
+async def _assemble_stream(
+    resp: httpx.Response,
+    on_delta: Callable[[str, str], None],
+    progress: dict[str, bool],
+) -> dict[str, Any]:
+    """Read an OpenAI-style SSE completion, forwarding text as it arrives."""
+    text: list[str] = []
+    reasoning: list[str] = []
+    calls: dict[int, dict[str, str]] = {}
+    finish = ""
+    usage: Any = None
+    model = ""
+
+    def forward(kind: str, fragment: str) -> None:
+        progress["started"] = True
+        try:
+            on_delta(kind, fragment)
+        except Exception as exc:  # noqa: BLE001 - a listener must not end the stream
+            log.debug("stream listener failed: %s", exc)
+
+    async for raw_line in resp.aiter_lines():
+        line = raw_line.strip()
+        if not line.startswith("data:"):
+            continue
+        data = line[5:].strip()
+        if data == "[DONE]":
+            break
+        try:
+            chunk = json.loads(data)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(chunk, dict):
+            continue
+        if chunk.get("error"):
+            raise RuntimeError(f"the gateway ended the stream with an error: {chunk['error']}")
+        usage = chunk.get("usage") or usage
+        model = chunk.get("model") or model
+        for choice in chunk.get("choices") or []:
+            delta = choice.get("delta") or {}
+            content = delta.get("content")
+            if isinstance(content, str) and content:
+                text.append(content)
+                forward("text", content)
+            thought = delta.get("reasoning_content") or delta.get("reasoning")
+            if isinstance(thought, str) and thought:
+                reasoning.append(thought)
+                forward("reasoning", thought)
+            for tc in delta.get("tool_calls") or []:
+                slot = calls.setdefault(
+                    int(tc.get("index") or 0), {"id": "", "name": "", "arguments": ""}
+                )
+                if tc.get("id"):
+                    slot["id"] = str(tc["id"])
+                fn = tc.get("function") or {}
+                if fn.get("name") and fn["name"] != slot["name"]:
+                    slot["name"] += str(fn["name"])
+                if fn.get("arguments"):
+                    slot["arguments"] += str(fn["arguments"])
+            if choice.get("finish_reason"):
+                finish = str(choice["finish_reason"])
+
+    message: dict[str, Any] = {"role": "assistant", "content": "".join(text) or None}
+    if calls:
+        message["tool_calls"] = [
+            {
+                "id": slot["id"] or f"call_{index}",
+                "type": "function",
+                "function": {"name": slot["name"], "arguments": slot["arguments"] or "{}"},
+            }
+            for index, slot in sorted(calls.items())
+        ]
+    if reasoning:
+        message["reasoning_content"] = "".join(reasoning)
+    payload: dict[str, Any] = {
+        "choices": [{"index": 0, "message": message, "finish_reason": finish or None}],
+    }
+    if usage:
+        payload["usage"] = usage
+    if model:
+        payload["model"] = model
+    return payload
+
+
+class StreamInterrupted(RuntimeError):
+    """A streamed completion failed after some of it was already shown.
+
+    Not retried and not failed over to the secondary model: the opening tokens
+    are on someone's screen, and a fresh answer would be appended to them.
+    """
 
 
 class BudgetExhausted(RuntimeError):
@@ -626,17 +814,41 @@ async def _steps(
     audit_id: str,
 ) -> None:
     """The plan-act-observe loop itself, split out so `run` can wrap it in one
-    span and one set of run metrics without indenting the whole body."""
+    span and one set of run metrics without indenting the whole body.
+
+    `session.observer`, when there is one, hears each step open and close,
+    each completion (token by token where the gateway streams) and each tool
+    call's start and decision. It is notified through `notify`, which never
+    raises, so observing a run cannot change how it ends."""
+    observer = session.observer
+    streaming = (
+        observer is not None
+        and getattr(gateway, "streams", False)
+        and callable(getattr(observer, "model_delta", None))
+    )
     for step in range(session.max_steps):
+        if step:
+            notify(observer, "step_finished", step)
         result.steps = step + 1
+        notify(observer, "step_started", step + 1)
         try:
-            payload = await gateway.chat(
-                messages,
-                specs,
-                tenant=session.tenant,
-                model=session.model,
-                bearer=session.bearer,
-            )
+            if streaming:
+                payload = await gateway.chat(
+                    messages,
+                    specs,
+                    tenant=session.tenant,
+                    model=session.model,
+                    bearer=session.bearer,
+                    on_delta=observer.model_delta,
+                )
+            else:
+                payload = await gateway.chat(
+                    messages,
+                    specs,
+                    tenant=session.tenant,
+                    model=session.model,
+                    bearer=session.bearer,
+                )
         except BudgetExhausted as exc:
             result.kind, result.error = "budget_exhausted", str(exc)
             break
@@ -653,6 +865,8 @@ async def _steps(
         calls = [ToolCall(**tc) for tc in (raw.get("tool_calls") or [])]
         text = raw.get("content") or ""
         finish = str(choice.get("finish_reason") or "")
+        thought = raw.get("reasoning_content") or raw.get("reasoning") or ""
+        notify(observer, "model_turn", text, thought if isinstance(thought, str) else "")
 
         if not calls and not text.strip():
             # NEITHER content nor a tool call. Not an answer — a degenerate turn.
@@ -689,7 +903,24 @@ async def _steps(
                 result.kind = "budget_exhausted"
                 result.error = f"per-operation tool-call cap ({session.max_tool_calls}) reached"
                 break
+            notify(observer, "tool_started", call.id, call.function.name, call.function.arguments)
+            recorded = len(result.tool_calls)
             output = await _invoke(toolbox, call, session, result, audit_id)
+            if observer is not None:
+                decision = (
+                    str(result.tool_calls[-1].get("decision", ""))
+                    if len(result.tool_calls) > recorded
+                    else "error"
+                )
+                error = output.get("error") if isinstance(output, dict) else None
+                notify(
+                    observer,
+                    "tool_finished",
+                    call.id,
+                    call.function.name,
+                    decision,
+                    str(error) if error else "",
+                )
             # Masked HERE, as the tool result enters the conversation — not only
             # in the client on the way out. A credential that reaches the
             # transcript is in the audit record, in `/chat`'s response and in
@@ -725,6 +956,8 @@ async def _steps(
             # An "answer" with no text and an error is not an answer. Callers
             # branch on `kind`; this one used to render as an empty success.
             result.kind = "error"
+    if result.steps:
+        notify(observer, "step_finished", result.steps)
 
     if result.pull_requests and result.kind == "answer":
         result.kind = "proposed"
