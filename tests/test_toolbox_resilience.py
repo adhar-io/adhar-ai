@@ -12,6 +12,7 @@ produce the failure — an in-process fake cannot lose its transport.
 
 from __future__ import annotations
 
+import os
 import subprocess
 import time
 
@@ -25,10 +26,18 @@ BASE = f"http://127.0.0.1:{PORT}"
 
 
 def _start() -> subprocess.Popen:
+    # No kubeconfig, so `list_xrs` fails FAST with "Kubernetes not configured".
+    # Inheriting the ambient one made these tests depend on whichever cluster
+    # it names: an unreachable API server does not fail, it hangs on the OS
+    # connect timeout (~75s, three retries), the MCP client gives up first, and
+    # a healthy session reads as "SSE stream ended without a response".
+    env = {**os.environ, "KUBECONFIG": os.devnull}
+    env.pop("KUBERNETES_SERVICE_HOST", None)
     return subprocess.Popen(
         ["uv", "run", "adhar-ai", "mcp", "--domain", "provision", f"--listen=:{PORT}"],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
+        env=env,
     )
 
 
